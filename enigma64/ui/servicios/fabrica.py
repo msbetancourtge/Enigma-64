@@ -24,7 +24,7 @@ from .adaptadores import (
     AdaptadorFPU, AdaptadorMemoria, AdaptadorMMIO, AdaptadorRegistros,
 )
 from .estructuras import AdaptadorEstructuras
-from .traduccion import AdaptadorTraduccion
+from .traduccion import AdaptadorCompiladorSPL, AdaptadorTraduccion
 
 
 class Maquina:
@@ -54,6 +54,11 @@ class Maquina:
         # Tarea 27: traductor CacaoCore-64 -> Enigma-64 sobre la misma maquina.
         self.traduccion = AdaptadorTraduccion(
             memoria=self.memoria, cargador=self.cargador, cpu=self.cpu,
+        )
+        # Taller 02: compilador SPL (generador de expresiones, Integrante 5).
+        self.compilador_spl = AdaptadorCompiladorSPL(
+            memoria=self.memoria, cargador=self.cargador, cpu=self.cpu,
+            registros=self.registros,
         )
         # Tarea 29: panel visual de vectores y matrices sobre la misma maquina.
         self.estructuras = AdaptadorEstructuras(

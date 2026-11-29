@@ -9,6 +9,8 @@ Exporta:
 - Taller 02: nodos del AST y analizador sintáctico LALR(1) (Integrantes 2 y 3).
 - Taller 02: ajuste léxico (Literal b) y analizador semántico con ámbitos,
   TDA y coerción IEEE 754 (Integrante 4).
+- Taller 02: generador de código Parte 1 - expresiones, ALU de 64 bits y
+  FPU IEEE 754 (Integrante 5).
 """
 
 from spl.compilador.tablas import (
@@ -95,6 +97,21 @@ from spl.compilador.semantico import (
     TipoResuelto,
 )
 
+# Generador de código (Integrante 5): importación diferida para que
+# `python -m spl.compilador.generador` no cargue el módulo dos veces.
+_NOMBRES_GENERADOR = frozenset({
+    "EmisorASM", "ErrorGeneracion", "GeneracionPendiente", "GeneradorCodigoSPL",
+    "generar_programa_expresion", "compilar_expresion_spl", "CompilacionExpresion",
+})
+
+
+def __getattr__(nombre):
+    if nombre in _NOMBRES_GENERADOR:
+        from spl.compilador import generador
+
+        return getattr(generador, nombre)
+    raise AttributeError(f"module 'spl.compilador' has no attribute {nombre!r}")
+
 __all__ = [
     # Tablas de Símbolos & Literales (Integrante 6)
     "TipoNumero",
@@ -180,4 +197,12 @@ __all__ = [
     "FirmaFuncion",
     "TablaAmbitos",
     "TablaSimbolosSemantica",
+    # Generador de Código Parte 1: expresiones, ALU y FPU IEEE 754 (Taller 02 - Integrante 5)
+    "EmisorASM",
+    "ErrorGeneracion",
+    "GeneracionPendiente",
+    "GeneradorCodigoSPL",
+    "generar_programa_expresion",
+    "compilar_expresion_spl",
+    "CompilacionExpresion",
 ]

@@ -237,10 +237,16 @@ class TextoMono(tk.Frame):
     """Area de texto oscura y monoespaciada, con barra de desplazamiento."""
 
     def __init__(self, maestro, alto: int = 12, ancho: int = 60,
-                 editable: bool = False, tam: int = 10) -> None:
+                 editable: bool = False, tam: int = 10, horizontal: bool = False) -> None:
         super().__init__(maestro, bg=PALETA["borde"])
         interior = tk.Frame(self, bg=PALETA["abismo"])
         interior.pack(fill="both", expand=True, padx=1, pady=1)
+        # horizontal=True: barra inferior para lineas mas largas que el area
+        # (asi el area puede ser estrecha sin perder el final de las lineas).
+        barra_h = None
+        if horizontal:
+            barra_h = ttk.Scrollbar(interior, orient="horizontal")
+            barra_h.pack(side="bottom", fill="x")
 
         self.texto = tk.Text(
             interior, height=alto, width=ancho, font=mono(tam),
@@ -254,6 +260,9 @@ class TextoMono(tk.Frame):
         barra = ttk.Scrollbar(interior, orient="vertical", command=self.texto.yview)
         barra.pack(side="right", fill="y")
         self.texto.configure(yscrollcommand=barra.set)
+        if barra_h is not None:
+            barra_h.configure(command=self.texto.xview)
+            self.texto.configure(xscrollcommand=barra_h.set)
 
         self.editable = editable
         if not editable:
@@ -549,6 +558,42 @@ class MarcaNoctua(tk.Canvas):
 # ---------------------------------------------------------------------------
 
 
+def envolver_al_ancho(etiqueta: tk.Label, margen: int = 4, minimo: int = 120) -> tk.Label:
+    """
+    Hace que una etiqueta de varias lineas parta el texto al ancho que
+    realmente tiene, en vez de a un ``wraplength`` fijo. Un ``wraplength``
+    fijo mayor que la ventana obliga al contenedor a ser mas ancho que ella y
+    deja fuera de la vista lo que esta a la derecha.
+
+    La etiqueta debe empaquetarse con ``fill="x"`` (o ``sticky="ew"``).
+    """
+    etiqueta.configure(wraplength=minimo)
+
+    # Si la etiqueta vive dentro de un MarcoDesplazable, el tope es el ancho
+    # VISIBLE del marco: de lo contrario, al encoger la ventana la etiqueta
+    # conservaria su ancho anterior y el marco nunca volveria a estrecharse.
+    visor = etiqueta.master
+    while visor is not None and not isinstance(visor, MarcoDesplazable):
+        visor = visor.master
+
+    def recalcular(_evento=None) -> None:
+        if not etiqueta.winfo_exists():
+            return
+        ancho = etiqueta.winfo_width()
+        if visor is not None:
+            lienzo = visor.lienzo
+            desde_borde = etiqueta.winfo_rootx() - lienzo.winfo_rootx() + int(lienzo.canvasx(0))
+            ancho = min(ancho, lienzo.winfo_width() - desde_borde - 8)
+        nuevo = max(minimo, ancho - margen)
+        if int(str(etiqueta.cget("wraplength")) or 0) != nuevo:
+            etiqueta.configure(wraplength=nuevo)
+
+    etiqueta.bind("<Configure>", recalcular, add="+")
+    if visor is not None:
+        visor.lienzo.bind("<Configure>", recalcular, add="+")
+    return etiqueta
+
+
 class MarcoDesplazable(tk.Frame):
     """
     Marco que se desplaza verticalmente cuando su contenido no cabe.
@@ -567,41 +612,88 @@ class MarcoDesplazable(tk.Frame):
 
         self.lienzo = tk.Canvas(self, bg=fondo, highlightthickness=0, bd=0)
         self.barra = ttk.Scrollbar(self, orient="vertical", command=self.lienzo.yview)
-        self.lienzo.configure(yscrollcommand=self._al_desplazar)
+        self.barra_h = ttk.Scrollbar(self, orient="horizontal", command=self.lienzo.xview)
+        self.lienzo.configure(yscrollcommand=self._al_desplazar,
+                              xscrollcommand=self._al_desplazar_h)
 
         self.lienzo.pack(side="left", fill="both", expand=True)
-        # La barra solo aparece cuando hace falta (la gestiona _al_desplazar).
+        # Las barras solo aparecen cuando hacen falta (_al_desplazar / _al_desplazar_h).
         self._barra_visible = False
+        self._barra_h_visible = False
 
         self.interior = tk.Frame(self.lienzo, bg=fondo)
         self._ventana = self.lienzo.create_window((0, 0), window=self.interior,
                                                   anchor="nw")
+        self._ancho_fijado = -1
 
         self.interior.bind("<Configure>", self._al_cambiar_interior)
         self.lienzo.bind("<Configure>", self._al_cambiar_lienzo)
         self.bind("<Enter>", lambda _e: self._enlazar_rueda(True))
         self.bind("<Leave>", lambda _e: self._enlazar_rueda(False))
+        # El ancho pedido por el contenido puede crecer sin que cambie el tamano
+        # real del marco (Tk no avisa de eso), asi que se revisa periodicamente.
+        self._vigilancia = self.after(400, self._vigilar_ancho)
+        self.bind("<Destroy>", self._al_destruir, add="+")
 
     # -- ajuste de tamano ---------------------------------------------------
+
+    def _ajustar_ancho(self) -> None:
+        """
+        El contenido ocupa todo el ancho disponible. Si pide mas de lo que hay
+        (pantallas pequenas), conserva su ancho natural y aparece la barra
+        horizontal, en vez de aplastar los widgets del borde derecho.
+        """
+        disponible = self.lienzo.winfo_width()
+        if disponible <= 1:
+            return
+        ancho = max(disponible, self.interior.winfo_reqwidth())
+        if ancho != self._ancho_fijado:
+            self._ancho_fijado = ancho
+            self.lienzo.itemconfigure(self._ventana, width=ancho)
+
+    def _vigilar_ancho(self) -> None:
+        try:
+            if self.winfo_ismapped():
+                self._ajustar_ancho()
+            self._vigilancia = self.after(400, self._vigilar_ancho)
+        except tk.TclError:
+            self._vigilancia = None
+
+    def _al_destruir(self, evento) -> None:
+        if evento.widget is self and self._vigilancia is not None:
+            try:
+                self.after_cancel(self._vigilancia)
+            except tk.TclError:
+                pass
+            self._vigilancia = None
 
     def _al_cambiar_interior(self, _evento=None) -> None:
         self.lienzo.configure(scrollregion=self.lienzo.bbox("all"))
 
-    def _al_cambiar_lienzo(self, evento) -> None:
-        # El contenido siempre ocupa todo el ancho disponible; solo se
-        # desplaza en vertical.
-        self.lienzo.itemconfigure(self._ventana, width=evento.width)
+    def _al_cambiar_lienzo(self, _evento=None) -> None:
+        self._ajustar_ancho()
 
     def _al_desplazar(self, inicio: str, fin: str) -> None:
         """Muestra la barra solo si el contenido desborda."""
         necesita = not (float(inicio) <= 0.0 and float(fin) >= 1.0)
         if necesita and not self._barra_visible:
-            self.barra.pack(side="right", fill="y")
+            self.barra.pack(side="right", fill="y", before=self.lienzo)
             self._barra_visible = True
         elif not necesita and self._barra_visible:
             self.barra.pack_forget()
             self._barra_visible = False
         self.barra.set(inicio, fin)
+
+    def _al_desplazar_h(self, inicio: str, fin: str) -> None:
+        """Barra horizontal: solo si el contenido no cabe a lo ancho."""
+        necesita = not (float(inicio) <= 0.0 and float(fin) >= 1.0)
+        if necesita and not self._barra_h_visible:
+            self.barra_h.pack(side="bottom", fill="x", before=self.lienzo)
+            self._barra_h_visible = True
+        elif not necesita and self._barra_h_visible:
+            self.barra_h.pack_forget()
+            self._barra_h_visible = False
+        self.barra_h.set(inicio, fin)
 
     # -- rueda del raton ----------------------------------------------------
 
@@ -610,10 +702,25 @@ class MarcoDesplazable(tk.Frame):
             self.lienzo.bind_all("<Button-4>", self._rueda)
             self.lienzo.bind_all("<Button-5>", self._rueda)
             self.lienzo.bind_all("<MouseWheel>", self._rueda)
+            self.lienzo.bind_all("<Shift-Button-4>", self._rueda_h)
+            self.lienzo.bind_all("<Shift-Button-5>", self._rueda_h)
+            self.lienzo.bind_all("<Shift-MouseWheel>", self._rueda_h)
         else:
-            self.lienzo.unbind_all("<Button-4>")
-            self.lienzo.unbind_all("<Button-5>")
-            self.lienzo.unbind_all("<MouseWheel>")
+            for secuencia in ("<Button-4>", "<Button-5>", "<MouseWheel>",
+                              "<Shift-Button-4>", "<Shift-Button-5>", "<Shift-MouseWheel>"):
+                self.lienzo.unbind_all(secuencia)
+
+    def _rueda_h(self, evento) -> None:
+        """Shift + rueda desplaza a lo ancho cuando hay barra horizontal."""
+        if not self._barra_h_visible:
+            return
+        if evento.num == 4:
+            paso = -1
+        elif evento.num == 5:
+            paso = 1
+        else:
+            paso = -1 if evento.delta > 0 else 1
+        self.lienzo.xview_scroll(paso, "units")
 
     def _rueda(self, evento) -> None:
         if not self._barra_visible:

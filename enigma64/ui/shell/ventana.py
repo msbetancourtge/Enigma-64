@@ -33,6 +33,7 @@ from ..core.widgets import Insignia, MarcaNoctua, MarcoDesplazable
 from ..paneles.panel_algoritmos import PanelAlgoritmos
 from ..paneles.panel_alu import PanelALU
 from ..paneles.panel_cargador import PanelCargador
+from ..paneles.panel_compilador_spl import PanelCompiladorSPL
 from ..paneles.panel_consola import PanelConsola
 from ..paneles.panel_cpu import PanelCPU
 from ..paneles.panel_estructuras import PanelEstructuras
@@ -55,6 +56,7 @@ PESTANAS = (
     (PanelMMIO, "mmio", "I/O mapeada"),
     (PanelAlgoritmos, "algoritmos", "Algoritmos"),
     (PanelTraduccion, "traduccion", "Traductor"),
+    (PanelCompiladorSPL, "compilador_spl", "Compilador SPL"),
     (PanelEstructuras, "estructuras", "Estructuras"),
 )
 
@@ -95,8 +97,13 @@ class VentanaEnigma(tk.Tk):
         """
         ancho_pantalla = self.winfo_screenwidth()
         alto_pantalla = self.winfo_screenheight()
-        ancho = min(1500, ancho_pantalla - 40)
-        alto = min(940, alto_pantalla - 80)
+        # Hasta 1920 px de pantalla se conserva el tamano de siempre (1500 x 940);
+        # en monitores mas grandes la ventana crece para que los paneles anchos
+        # (Traductor, Compilador SPL, Estructuras) quepan sin desplazamiento.
+        tope_ancho = 1500 if ancho_pantalla <= 1920 else int(ancho_pantalla * 0.8)
+        tope_alto = 940 if alto_pantalla <= 1080 else int(alto_pantalla * 0.8)
+        ancho = min(tope_ancho, ancho_pantalla - 40)
+        alto = min(tope_alto, alto_pantalla - 80)
         x = max(0, (ancho_pantalla - ancho) // 2)
         y = max(0, (alto_pantalla - alto) // 3)
         self.geometry(f"{ancho}x{alto}+{x}+{y}")
