@@ -1,0 +1,188 @@
+"""
+Pruebas de integración de la fachada CompiladorSPL y del CLI `python -m spl.compilador`
+(Taller 02 - Integrante 6).
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+from enigma64 import BinarioEnigma
+from spl.compilador import (
+    BASE_DATOS_GLOBAL,
+    CompiladorSPL,
+    ResultadoCompilacion,
+    ResultadoEjecucion,
+)
+
+RAIZ = Path(__file__).resolve().parent.parent.parent
+
+
+class TestFachadaCompiladorSPL:
+    def test_compila_emite_pre_asm_e64_y_ejecuta_euclides(self, tmp_path):
+        fuente = tmp_path / "euclides.spl"
+        fuente.write_text(
+            """
+            #define A_INICIAL 1071
+            #define B_INICIAL 462
+            int resultado_global = 0;
+
+            function int mcd(int a, int b) {
+                while (b != 0) {
+                    int r = a % b;
+                    a = b;
+                    b = r;
+                }
+                return a;
+            }
+
+            int main() {
+                resultado_global = mcd(A_INICIAL, B_INICIAL);
+                return resultado_global;
+            }
+            """.strip()
+            + "\n",
+            encoding="utf-8",
+        )
+
+        ruta_asm = tmp_path / "euclides.asm"
+        ruta_e64 = tmp_path / "euclides.e64"
+
+        compilador = CompiladorSPL()
+        comp = compilador.compilar_archivo(
+            fuente,
+            emitir_pre=True,
+            ruta_salida_asm=ruta_asm,
+            ruta_salida_e64=ruta_e64,
+        )
+
+        assert isinstance(comp, ResultadoCompilacion)
+        assert comp.ok, comp.errores
+        assert (tmp_path / "euclides.pre").is_file()
+        assert "1071" in comp.codigo_pre and "462" in comp.codigo_pre
+        assert ruta_asm.is_file()
+        assert ruta_e64.is_file()
+
+        bin_leido = BinarioEnigma.deserializar_e64(ruta_e64.read_bytes())
+        assert bin_leido.codigo == comp.binario_usuario
+
+        ej = compilador.ejecutar(comp, paso_a_paso=True)
+        assert isinstance(ej, ResultadoEjecucion)
+        assert ej.detenido
+        assert ej.valor_retorno == 21
+        assert ej.r5_bits == 21
+        assert len(ej.traza) > 10
+        assert ej.traza[0].pc == 0x00200000
+        assert ej.traza[-1].instruccion == "HLT"
+        assert "[Dir 0x00200000 (.text+0x0000" in ej.volcado_binario_ram
+        assert f"Base .text: 0x00200000 ({len(comp.binario_usuario)} B)" in ej.volcado_binario_ram
+        assert "ENTER 24" in ej.volcado_binario_ram
+        assert ("resultado_global", "int", BASE_DATOS_GLOBAL, 21) in ej.globales_en_ram
+
+    def test_ejecucion_fpu_separada_y_traza_con_fpu(self):
+        fuente = """
+        float main() {
+            float x = 3.5;
+            return x * 2.0 + 1.0;
+        }
+        """
+        compilador = CompiladorSPL()
+        comp = compilador.compilar(fuente, forzar_fpu_separada=True, incluir_fpu_en_binario=True)
+        assert comp.ok, comp.errores
+        assert comp.fpu_separada
+        assert "Modulo FPU IEEE 754 residente" in comp.volcado_binario
+
+        ej = compilador.ejecutar(comp, paso_a_paso=True, incluir_fpu=True)
+        assert ej.valor_retorno == 8.0
+        assert any(p.en_fpu for p in ej.traza)
+        pasos_fpu = [p for p in ej.traza if p.en_fpu]
+        assert any(p.instruccion != "?" and p.instruccion != "[FPU IEEE 754]" for p in pasos_fpu)
+        assert len(ej.resumir_traza(incluir_fpu=False)) < len(ej.traza)
+
+    def test_reporta_errores_por_etapa(self):
+        compilador = CompiladorSPL()
+
+        c_pre = compilador.compilar_texto('#include "no_existe_jamas_12345.h"\nint main() { return 0; }')
+        assert not c_pre.ok and c_pre.errores[0].etapa == "preprocesador"
+
+        c_lex = compilador.compilar_texto("int main() { int x = @; return 0; }")
+        assert not c_lex.ok and c_lex.errores[0].etapa == "lexico"
+
+        c_sin = compilador.compilar_texto("int main() { int x = ; return 0; }")
+        assert not c_sin.ok and c_sin.errores[0].etapa == "sintactico"
+
+        c_sem = compilador.compilar_texto("int main() { return no_declarada; }")
+        assert not c_sem.ok and c_sem.errores[0].etapa == "semantico"
+
+
+class TestCLICompiladorSPL:
+    def test_cli_compilar_emitir_pre_binario_y_paso_a_paso(self, tmp_path):
+        src = tmp_path / "prog.spl"
+        src.write_text(
+            """
+            #define FACTOR 3
+            int total = 0;
+            int main() {
+                total = 7 * FACTOR;
+                return total;
+            }
+            """.strip()
+            + "\n",
+            encoding="utf-8",
+        )
+        asm_out = tmp_path / "salida.asm"
+        e64_out = tmp_path / "salida.e64"
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "spl.compilador",
+                str(src),
+                "-o",
+                str(asm_out),
+                "--emitir-pre",
+                "--binario",
+                "--ejecutar",
+                "--paso-a-paso",
+                "--e64",
+                str(e64_out),
+                "--sin-asm",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(RAIZ),
+        )
+        assert res.returncode == 0, res.stderr
+        assert (tmp_path / "prog.pre").is_file()
+        assert asm_out.is_file()
+        assert e64_out.is_file()
+        assert "00010100" in res.stdout
+        assert "rel. a 0x00200000" in res.stdout
+        assert "R5 (RV) = 0x0000000000000015 = 21  (int)" in res.stdout
+        assert "total = 21" in res.stdout
+
+    def test_cli_error_semantico_devuelve_1_y_cpu_devuelve_2(self, tmp_path):
+        err_src = tmp_path / "err.spl"
+        err_src.write_text("int main() { return falta; }\n", encoding="utf-8")
+        res1 = subprocess.run(
+            [sys.executable, "-m", "spl.compilador", str(err_src), "--compilar"],
+            capture_output=True,
+            text=True,
+            cwd=str(RAIZ),
+        )
+        assert res1.returncode == 1
+        assert "[SEMANTICO]" in res1.stderr
+
+        div0_src = tmp_path / "div0.spl"
+        div0_src.write_text("int main() { int a = 5; int b = 0; return a / b; }\n", encoding="utf-8")
+        res2 = subprocess.run(
+            [sys.executable, "-m", "spl.compilador", str(div0_src), "--ejecutar", "--sin-asm"],
+            capture_output=True,
+            text=True,
+            cwd=str(RAIZ),
+        )
+        assert res2.returncode == 2
+        assert "DivisionPorCero" in res2.stderr

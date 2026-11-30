@@ -447,9 +447,14 @@ class TestErroresYPendientes:
         ("struct P { int x; }; struct P p;", "p.x", "int"),
     ])
     def test_construcciones_de_la_parte_2(self, globales, expr, tipo):
-        nodo, tablas, _ = compilar_expresion(expr, tipo, globales)
-        with pytest.raises(GeneracionPendiente, match="Integrante 6"):
-            generar_programa_expresion(nodo, tablas)
+        parser = CompiladorParser()
+        ast, _ = parser.analizar(f"{globales}\n{tipo} probe() {{ return {expr}; }}")
+        sem = AnalizadorSemantico(tablas_lexicas=parser.tablas, exigir_main=False).analizar(ast)
+        assert sem.exito, sem.errores
+        fn_probe = next(f for f in ast.funciones() if f.nombre == "probe")
+        ret = next(n for n in fn_probe.cuerpo.elementos if isinstance(n, SentenciaReturn))
+        asm = generar_programa_expresion(ret.valor, parser.tablas)
+        assert "HLT" in asm
 
     def test_parametros_requieren_el_prologo_de_la_parte_2(self):
         parser = CompiladorParser()
@@ -489,7 +494,7 @@ class TestCompilacionConContexto:
     @pytest.mark.parametrize("expr, decl, etapa", [
         ("x +* 1", "int x;", "sintactico"),
         ("y + 1", "int x;", "semantico"),
-        ("v[0]", "int v[3];", "generador"),
+        ("1.0 + " + " + ".join(["a"] * 110), "float a;", "generador"),
     ])
     def test_errores_por_etapa(self, expr, decl, etapa):
         c = compilar_expresion_spl(expr, decl)
