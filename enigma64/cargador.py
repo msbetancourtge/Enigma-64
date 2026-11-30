@@ -33,6 +33,7 @@ from .memoria import (
 from .registros import (
     BITS,
     MASK64,
+    NOMBRE_POR_CODIGO,
     PC_RESET,
     SP_RESET,
     SR_RESET,
@@ -429,6 +430,185 @@ class BinarioEnigma:
             reubicable=False,
         )
 
+    def formatear_binario_bits(self, direccion_base: Optional[int] = None) -> str:
+        """
+        Devuelve el volcado binario estricto en cadenas puras de 0s y 1s para las
+        secciones .text y .data de este ejecutable, desglosado por instrucción (1..5 B)
+        y por palabra de 64 bits con indicación explícita de cada base relativa.
+        """
+        base = self.direccion_base if direccion_base is None else direccion_base
+        entry = (
+            self.entry_point + (base - self.direccion_base)
+            if direccion_base is not None
+            else self.entry_point
+        )
+        return _formatear_imagen_binaria_bits(
+            codigo=bytes(self.codigo),
+            datos=bytes(self.datos),
+            base_codigo=base,
+            base_datos=base + len(self.codigo),
+            entry_point=entry,
+            origen="BinarioEnigma (.e64)",
+        )
+
+
+def _bits_byte_a_byte(datos: Union[bytes, bytearray]) -> str:
+    """Convierte una secuencia de bytes en grupos de 8 bits separados por espacio."""
+    return " ".join(f"{b:08b}" for b in datos)
+
+
+def _nombre_registro_codigo(codigo: int) -> str:
+    return NOMBRE_POR_CODIGO.get(codigo, f"R?{codigo:X}")
+
+
+def _con_signo_16_bits(valor: int) -> int:
+    return valor - 0x10000 if valor & 0x8000 else valor
+
+
+def _campos_instruccion_bits(mnemonico: str, formato: str, crudo: bytes) -> str:
+    """Formatea los campos reales del ISA en binario (Opcode, Rd, Rs1, Rs2, Imm16/Off16/Rel16/Addr32)."""
+    grupos: List[str] = [f"Opcode:{crudo[0]:08b}"]
+    if formato == "none":
+        return " | ".join(grupos)
+    if formato in ("unary", "register"):
+        grupos.append(f"Rd:{crudo[1] >> 4:04b} Relleno:{crudo[1] & 0xF:04b}")
+    elif formato == "rr":
+        destino = "Relleno" if mnemonico == "CMP" else "Rd"
+        grupos.append(f"{destino}:{crudo[1] >> 4:04b} Rs1:{crudo[1] & 0xF:04b}")
+        grupos.append(f"Rs2:{crudo[2] >> 4:04b} Relleno:{crudo[2] & 0xF:04b}")
+    elif formato in ("imm", "memory"):
+        nombre_campo = "Imm16" if formato == "imm" else "Off16"
+        grupos.append(f"Rd:{crudo[1] >> 4:04b} Rs1:{crudo[1] & 0xF:04b}")
+        grupos.append(f"{nombre_campo}:{int.from_bytes(crudo[2:4], 'big'):016b}")
+    elif formato == "relative":
+        grupos.append(f"Rel16:{int.from_bytes(crudo[1:3], 'big'):016b}")
+    elif formato == "enter":
+        grupos.append(f"Relleno:{crudo[1]:08b}")
+        grupos.append(f"Imm16:{int.from_bytes(crudo[2:4], 'big'):016b}")
+    else:  # absolute
+        grupos.append(f"Addr32:{int.from_bytes(crudo[1:5], 'big'):032b}")
+    return " | ".join(grupos)
+
+
+def _ensamblador_instruccion_bits(mnemonico: str, formato: str, crudo: bytes) -> str:
+    """Reconstruye el mnemónico y los operandos a partir de los bytes decodificados."""
+    if formato == "none":
+        return mnemonico
+    if formato in ("unary", "register"):
+        return f"{mnemonico} {_nombre_registro_codigo(crudo[1] >> 4)}"
+    if formato == "rr":
+        if mnemonico == "CMP":
+            return (
+                f"CMP {_nombre_registro_codigo(crudo[1] & 0xF)}, "
+                f"{_nombre_registro_codigo(crudo[2] >> 4)}"
+            )
+        return (
+            f"{mnemonico} {_nombre_registro_codigo(crudo[1] >> 4)}, "
+            f"{_nombre_registro_codigo(crudo[1] & 0xF)}, "
+            f"{_nombre_registro_codigo(crudo[2] >> 4)}"
+        )
+    if formato == "imm":
+        inmediato = _con_signo_16_bits(int.from_bytes(crudo[2:4], "big"))
+        return (
+            f"{mnemonico} {_nombre_registro_codigo(crudo[1] >> 4)}, "
+            f"{_nombre_registro_codigo(crudo[1] & 0xF)}, {inmediato}"
+        )
+    if formato == "memory":
+        desp = _con_signo_16_bits(int.from_bytes(crudo[2:4], "big"))
+        signo = "-" if desp < 0 else "+"
+        return (
+            f"{mnemonico} {_nombre_registro_codigo(crudo[1] >> 4)}, "
+            f"[{_nombre_registro_codigo(crudo[1] & 0xF)} {signo} {abs(desp)}]"
+        )
+    if formato == "relative":
+        rel = _con_signo_16_bits(int.from_bytes(crudo[1:3], "big"))
+        return f"{mnemonico} {rel:+d}"
+    if formato == "enter":
+        return f"{mnemonico} {_con_signo_16_bits(int.from_bytes(crudo[2:4], 'big'))}"
+    return f"{mnemonico} 0x{int.from_bytes(crudo[1:5], 'big'):08X}"
+
+
+def _formatear_imagen_binaria_bits(
+    codigo: bytes,
+    datos: bytes,
+    base_codigo: int,
+    base_datos: int,
+    entry_point: int,
+    origen: str,
+) -> str:
+    """
+    Formatea una imagen en cadenas puras de 0s y 1s agrupadas por el tamaño real
+    de cada instrucción (1..5 bytes) y cada palabra de 64 bits de datos, anotando
+    explícitamente la base relativa de cada dirección y salto REL16.
+    """
+    from .cpu import _INSTRUCTIONS as _INSTRUCCIONES_ISA
+
+    tam_total = len(codigo) + len(datos)
+    lineas: List[str] = [
+        f"Volcado binario estricto (0s y 1s) - {origen}",
+        (
+            f"Base .text: 0x{base_codigo:08X} ({len(codigo)} B) | "
+            f"Base .data: 0x{base_datos:08X} ({len(datos)} B) | "
+            f"Entrada: 0x{entry_point:08X} | Total: {tam_total} B"
+        ),
+    ]
+
+    lineas.append("")
+    lineas.append(f"Seccion .text (direcciones relativas a la base de codigo usuario 0x{base_codigo:08X}):")
+    if not codigo:
+        lineas.append("  (vacia)")
+    else:
+        offset = 0
+        while offset < len(codigo):
+            dir_abs = base_codigo + offset
+            entrada = _INSTRUCCIONES_ISA.get(codigo[offset])
+            if entrada is None or offset + entrada[2] > len(codigo):
+                crudo = codigo[offset : offset + 1]
+                lineas.append(
+                    f"  [Dir 0x{dir_abs:08X} (.text+0x{offset:04X}, rel. a 0x{base_codigo:08X}) | 1 B] "
+                    f"{_bits_byte_a_byte(crudo)} -> dato/byte no decodificado (0x{crudo[0]:02X})"
+                )
+                offset += 1
+                continue
+
+            mnemonico, formato, longitud = entrada
+            crudo = codigo[offset : offset + longitud]
+            ensamblador = _ensamblador_instruccion_bits(mnemonico, formato, crudo)
+            campos = _campos_instruccion_bits(mnemonico, formato, crudo)
+            linea = (
+                f"  [Dir 0x{dir_abs:08X} (.text+0x{offset:04X}, rel. a 0x{base_codigo:08X}) | {longitud} B] "
+                f"{_bits_byte_a_byte(crudo)} -> {ensamblador} ({campos})"
+            )
+            if formato == "relative":
+                rel = _con_signo_16_bits(int.from_bytes(crudo[1:3], "big"))
+                pc_siguiente = dir_abs + longitud
+                destino = pc_siguiente + rel
+                linea += (
+                    f" ; destino 0x{destino:08X} (desplazamiento {rel:+d} B "
+                    f"relativo al PC de la instruccion siguiente: P + {longitud} = 0x{pc_siguiente:08X})"
+                )
+            lineas.append(linea)
+            offset += longitud
+
+    if datos:
+        lineas.append("")
+        lineas.append(f"Seccion .data (direcciones relativas a la base de datos 0x{base_datos:08X}):")
+        for offset in range(0, len(datos), 8):
+            crudo = datos[offset : offset + 8]
+            dir_abs = base_datos + offset
+            valor = int.from_bytes(crudo, "big")
+            if len(crudo) == 8:
+                con_signo = valor - (1 << 64) if valor >> 63 else valor
+                desc = f"palabra 0x{valor:016X} = {con_signo}"
+            else:
+                desc = f"{len(crudo)} bytes 0x{valor:0{2 * len(crudo)}X}"
+            lineas.append(
+                f"  [Dir 0x{dir_abs:08X} (.data+0x{offset:04X}, rel. a 0x{base_datos:08X}) | {len(crudo)} B] "
+                f"{_bits_byte_a_byte(crudo)} -> {desc}"
+            )
+
+    return "\n".join(lineas)
+
 
 # ---------------------------------------------------------------------------
 # 3. Parser de Volcados en Texto (Hex / Bin / Dec)
@@ -518,6 +698,11 @@ class CargadorEnigma:
         self.ultima_direccion_cargada: int = 0
         self.ultimo_entry_point: int = 0
         self.ultimo_tamano_cargado: int = 0
+        self.ultima_base_codigo: int = 0
+        self.ultima_base_datos: int = 0
+        self.ultimo_tamano_codigo: int = 0
+        self.ultimo_tamano_datos: int = 0
+        self.ultimo_binario: Optional[BinarioEnigma] = None
 
     def conectar_hardware(
         self,
@@ -695,6 +880,11 @@ class CargadorEnigma:
         self.ultima_direccion_cargada = dir_base + tamano - 1
         self.ultimo_entry_point = entry_point
         self.ultimo_tamano_cargado = tamano
+        self.ultima_base_codigo = dir_base
+        self.ultima_base_datos = dir_base + binario.tamano_codigo
+        self.ultimo_tamano_codigo = binario.tamano_codigo
+        self.ultimo_tamano_datos = binario.tamano_datos
+        self.ultimo_binario = binario
 
         return {
             "direccion_base": dir_base,
@@ -706,6 +896,91 @@ class CargadorEnigma:
             "entry_point_hex": hex64(entry_point),
             "reubicable": binario.reubicable,
         }
+
+    def _leer_rango_ram(self, direccion_base: int, tamano: int) -> bytes:
+        """Lee exactamente `tamano` bytes consecutivos desde la RAM conectada."""
+        if self.ram is None:
+            raise ErrorCargador("No se ha conectado una instancia de RAMMemory al cargador.")
+        return bytes(leer_byte_directo(self.ram, direccion_base + i) for i in range(tamano))
+
+    def formatear_binario_bits(
+        self,
+        binario: Optional[BinarioEnigma] = None,
+        direccion_base: Optional[int] = None,
+        tamano_codigo: Optional[int] = None,
+        tamano_datos: Optional[int] = None,
+        base_datos: Optional[int] = None,
+        leer_desde_ram: bool = True,
+    ) -> str:
+        """
+        Imprime el volcado binario estricto (cadenas puras de 0s y 1s) de la imagen
+        .e64/.bin cargada en RAM o de un BinarioEnigma dado, desglosado por
+        instrucción de 1 a 5 bytes y sus campos (Opcode, Rd, Rs1, Imm16/Off16/Rel16/Addr32),
+        indicando explícitamente la base relativa de cada dirección.
+        """
+        objetivo = binario if binario is not None else self.ultimo_binario
+
+        if binario is not None:
+            base = direccion_base if direccion_base is not None else binario.direccion_base
+            tam_cod = binario.tamano_codigo if tamano_codigo is None else tamano_codigo
+            tam_dat = binario.tamano_datos if tamano_datos is None else tamano_datos
+            if (
+                leer_desde_ram
+                and self.ram is not None
+                and self.ultimo_tamano_cargado >= tam_cod + tam_dat
+                and self.ultima_base_codigo == base
+            ):
+                entry = self.ultimo_entry_point
+                codigo = self._leer_rango_ram(base, tam_cod)
+                dir_dat = base_datos if base_datos is not None else base + tam_cod
+                datos = self._leer_rango_ram(dir_dat, tam_dat) if tam_dat else b""
+                origen = "CargadorEnigma (RAM fisica)"
+            else:
+                entry = binario.entry_point
+                codigo = bytes(binario.codigo[:tam_cod])
+                datos = bytes(binario.datos[:tam_dat])
+                dir_dat = base_datos if base_datos is not None else base + tam_cod
+                origen = "CargadorEnigma (BinarioEnigma)"
+        elif self.ultimo_tamano_cargado > 0:
+            base = self.ultima_base_codigo if direccion_base is None else direccion_base
+            tam_cod = self.ultimo_tamano_codigo if tamano_codigo is None else tamano_codigo
+            tam_dat = self.ultimo_tamano_datos if tamano_datos is None else tamano_datos
+            dir_dat = (
+                base_datos
+                if base_datos is not None
+                else (self.ultima_base_datos if direccion_base is None else base + tam_cod)
+            )
+            entry = self.ultimo_entry_point
+            if leer_desde_ram and self.ram is not None:
+                codigo = self._leer_rango_ram(base, tam_cod)
+                datos = self._leer_rango_ram(dir_dat, tam_dat) if tam_dat else b""
+                origen = "CargadorEnigma (RAM fisica)"
+            elif objetivo is not None:
+                codigo = bytes(objetivo.codigo[:tam_cod])
+                datos = bytes(objetivo.datos[:tam_dat])
+                origen = "CargadorEnigma (BinarioEnigma)"
+            else:
+                raise ErrorCargador("No hay imagen ni RAM disponible para el volcado binario.")
+        elif direccion_base is not None and tamano_codigo is not None and self.ram is not None:
+            base = direccion_base
+            tam_cod = tamano_codigo
+            tam_dat = tamano_datos or 0
+            dir_dat = base_datos if base_datos is not None else base + tam_cod
+            entry = base
+            codigo = self._leer_rango_ram(base, tam_cod)
+            datos = self._leer_rango_ram(dir_dat, tam_dat) if tam_dat else b""
+            origen = "CargadorEnigma (RAM fisica)"
+        else:
+            raise ErrorCargador("No hay imagen cargada en memoria para formatear en binario.")
+
+        return _formatear_imagen_binaria_bits(
+            codigo=codigo,
+            datos=datos,
+            base_codigo=base,
+            base_datos=dir_dat,
+            entry_point=entry,
+            origen=origen,
+        )
 
     def cargar_bytes(
         self,
