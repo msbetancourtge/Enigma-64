@@ -1,53 +1,57 @@
 """
 Generador de Código del Compilador SPL -> Ensamblador nativo de Enigma-64.
-Parte 1: Expresiones, ALU de 64 bits y FPU IEEE 754 binary64.
-Taller 02, Literales d y e - Integrante 5.
+Parte 1 (Integrante 5): Expresiones, ALU de 64 bits y FPU IEEE 754 binary64.
+Parte 2 (Integrante 6): Funciones, marcos de pila (ENTER/LEAVE/RET), memoria
+global/local, arreglos 1D, matrices 2D Row-Major, TDA (struct/tda), cadenas,
+llamadas y estructuras de control de flujo.
+Taller 02, Literales d y e.
 
 Contrato de entrada y salida (Matriz de Modularidad, etapa 5):
 - Entrada: ProgramaAST anotado por AnalizadorSemantico (tipo_inferido y simbolo
-  en cada nodo, nodos CoercionTipo ya insertados) + TablaNum de
-  GestorTablasSimbolos (atributo patron_ieee754_hex de cada literal).
-- Transformación: recorrido Visitante de cada expresión y emisión de
-  instrucciones del ISA de Enigma-64. Las operaciones float se traducen a
-  CALL hacia las subrutinas reales de enigma64/fpu/.
+  en cada nodo, nodos CoercionTipo ya insertados) + TablaSimbolosSemantica +
+  TablaNum de GestorTablasSimbolos (atributo patron_ieee754_hex de cada literal).
+- Transformación: recorrido Visitante de todo el AST y emisión de instrucciones
+  del ISA de Enigma-64. Las operaciones float se traducen a CALL hacia las
+  subrutinas reales de enigma64/fpu/.
 - Salida: texto programa.asm con comentarios de trazabilidad (línea fuente,
   base de cada dirección relativa y desplazamiento REL16 de cada salto).
 
-Convención de evaluación (compatible con el ABI de la FPU):
-- Toda expresión deja su valor en R5 (RV): entero de 64 bits con signo, 0/1 para
-  bool, o el patrón IEEE 754 de 64 bits para float.
-- En una operación binaria el operando izquierdo queda en R1 y el derecho en R2
-  justo antes de operar, que es exactamente la entrada de FADD/FSUB/FMUL/FDIV/FCMP.
-- Las subrutinas de la FPU modifican R1..R4, así que los resultados intermedios
-  se preservan en la pila con PUSH/POP (relativos a R6/SP). Las hojas
-  (literales y variables escalares) se cargan directamente en R1/R2 sin pila.
-- R6 (SP) y R7 (BP) nunca se usan como temporales.
-
-Reparto con la Parte 2 (Integrante 6): sentencias, funciones, marcos de pila,
-acceso a vectores/matrices/TDA, llamadas, cadenas y parámetros se implementan
-en esta misma clase. Mientras tanto, esos nodos lanzan GeneracionPendiente.
-Puntos de extensión pensados para la Parte 2:
-- operando_parametro(simbolo): ubicación del parámetro tras el prólogo.
-- visitar_AccesoIndice / visitar_AccesoCampo / visitar_LlamadaFuncion /
-  visitar_LiteralCadena: deben dejar el valor en R5 como el resto de expresiones.
-- generar_expresion(expr) y generar_condicion(expr, etiqueta_falso): API que las
-  sentencias usan para evaluar expresiones y condiciones.
+Convención de evaluación y ABI de Enigma-64:
+- R0 = 0 cableado; R1..R4 = argumentos 1..4 (y temporales de expresión);
+  R5 (RV) = valor de retorno y acumulador de expresiones; R6 (SP) = puntero de
+  pila (inicia en 0x00400000); R7 (BP) = puntero de marco.
+- Argumentos 5+ en llamadas: se apilan de derecha a izquierda en [BP + 16],
+  [BP + 24], ... y el llamador limpia la pila tras el CALL.
+- Toda función respalda R1..R4 en su marco tras ENTER para evitar que las
+  subrutinas FPU o expresiones los sobreescriban.
 """
 
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from enigma64.ensamblador import _calcular_longitud, ensamblar
 from spl.compilador.ast_nodos import (
     AccesoCampo,
     AccesoIndice,
+    Asignacion,
+    Bloque,
+    ClausulaCase,
+    ClausulaDefault,
     CoercionTipo,
+    DeclaracionVariable,
+    Declarador,
+    DefinicionFuncion,
+    DefinicionTDA,
+    DefinicionTypedef,
     ExpresionBinaria,
     ExpresionUnaria,
     Identificador,
+    IncrementoDecremento,
+    ListaInicializadores,
     LiteralBooleano,
     LiteralCadena,
     LiteralCaracter,
@@ -55,10 +59,33 @@ from spl.compilador.ast_nodos import (
     LiteralFlotante,
     LlamadaFuncion,
     NodoAST,
+    ProgramaAST,
+    SentenciaBreak,
+    SentenciaContinue,
+    SentenciaDoWhile,
+    SentenciaExpresion,
+    SentenciaFor,
+    SentenciaIf,
+    SentenciaReturn,
+    SentenciaSwitch,
+    SentenciaVacia,
+    SentenciaWhile,
     Sizeof,
     VisitanteAST,
 )
-from spl.compilador.semantico import BASE_DATOS_GLOBAL, SimboloVariable
+from spl.compilador.semantico import (
+    BASE_DATOS_GLOBAL,
+    MAPA_ASIGNACION_COMPUESTA,
+    TAMANO_CABECERA_MATRIZ,
+    TAMANO_PALABRA,
+    DescriptorCampo,
+    DescriptorTipoTDA,
+    FirmaFuncion,
+    ResultadoSemantico,
+    SimboloVariable,
+    TablaSimbolosSemantica,
+    TipoResuelto,
+)
 from spl.compilador.tablas import GestorTablasSimbolos
 
 # ---------------------------------------------------------------------------
@@ -66,6 +93,7 @@ from spl.compilador.tablas import GestorTablasSimbolos
 # ---------------------------------------------------------------------------
 
 DIRECCION_BASE_CODIGO: int = 0x00200000
+DIRECCION_BASE_FPU: int = 0x00300000
 DIRECCION_PILA_INICIAL: int = 0x00400000
 MASK64: int = (1 << 64) - 1
 BIT_SIGNO_64: int = 1 << 63
@@ -78,6 +106,7 @@ RUTINAS_FPU_ARITMETICAS: Dict[str, str] = {"+": "FADD", "-": "FSUB", "*": "FMUL"
 RUTINA_FCMP: str = "FCMP"
 RUTINA_INT_A_FLOAT: str = "FPU_INT_TO_FLOAT"     # fconv.s (el PDF la llama FCONV_INT_A_FLOAT)
 RUTINA_FLOAT_A_INT: str = "FPU_FLOAT_TO_INT"     # fconv.s (el PDF la llama FCONV_FLOAT_A_INT)
+VALOR_FLOAT_UNO_BITS: int = 0x3FF0000000000000
 
 # Operadores enteros que se traducen a una sola instrucción RR de la ALU
 OPERACIONES_ALU_RR: Dict[str, str] = {
@@ -93,6 +122,8 @@ SALTOS_REL16 = frozenset({"JZ", "JNZ", "JC", "JNC", "JN", "JP", "JV", "JNV"})
 
 # Columna en la que se alinean los comentarios del .asm emitido
 _COLUMNA_COMENTARIO = 36
+
+_RE_DIMENSIONES_TIPO = re.compile(r"((?:\[\d*\])+)$")
 
 
 # ---------------------------------------------------------------------------
@@ -282,19 +313,42 @@ def texto_expresion(nodo: NodoAST) -> str:
     return type(nodo).__name__
 
 
+def _parsear_tipo_inferido(texto: Optional[str]) -> TipoResuelto:
+    """Reconstruye un TipoResuelto a partir de la cadena anotada en nodo.tipo_inferido."""
+    if not texto or texto == "<error>":
+        return TipoResuelto(base=texto or "void")
+    dims: Tuple[Optional[int], ...] = ()
+    base_txt = texto.strip()
+    m = _RE_DIMENSIONES_TIPO.search(base_txt)
+    if m:
+        dims_str = m.group(1)
+        base_txt = base_txt[: m.start()].strip()
+        dims = tuple(
+            int(part) if part else None
+            for part in re.findall(r"\[(\d*)\]", dims_str)
+        )
+    clase_tda: Optional[str] = None
+    if base_txt.startswith("struct "):
+        clase_tda = "struct"
+        base_txt = base_txt[len("struct ") :].strip()
+    elif base_txt.startswith("tda "):
+        clase_tda = "tda"
+        base_txt = base_txt[len("tda ") :].strip()
+    return TipoResuelto(base=base_txt, dimensiones=dims, clase_tda=clase_tda)
+
+
 # ---------------------------------------------------------------------------
-# 5. Generador de código (Parte 1: expresiones)
+# 5. Generador de código (Parte 1: expresiones + Parte 2: programa y memoria)
 # ---------------------------------------------------------------------------
 
 class GeneradorCodigoSPL(VisitanteAST):
     """
-    Traduce expresiones del AST anotado a ensamblador de Enigma-64.
+    Traduce el AST anotado (expresiones, declaraciones, memoria, TDA, control
+    de flujo y funciones) a ensamblador nativo de Enigma-64.
 
-    Uso típico (desde las sentencias de la Parte 2):
-        gen = GeneradorCodigoSPL(tablas_lexicas=parser.tablas)
-        gen.generar_expresion(sentencia_return.valor)      # valor en R5
-        gen.generar_condicion(sentencia_if.condicion, etiqueta_else)
-        print(gen.codigo_asm())
+    Uso típico:
+        gen = GeneradorCodigoSPL(tablas_lexicas=parser.tablas, tabla_semantica=sem.tabla)
+        asm = gen.generar_programa(ast, sem.tabla)
     """
 
     def __init__(
@@ -302,15 +356,38 @@ class GeneradorCodigoSPL(VisitanteAST):
         tablas_lexicas: Optional[GestorTablasSimbolos] = None,
         emisor: Optional[EmisorASM] = None,
         plegar_constantes: bool = True,
+        tabla_semantica: Optional[TablaSimbolosSemantica] = None,
     ) -> None:
         self.tablas = tablas_lexicas
         self.emisor = emisor if emisor is not None else EmisorASM()
         self.plegar_constantes = plegar_constantes
+        self.tabla_semantica = tabla_semantica
         self.rutinas_fpu_usadas: Set[str] = set()
+
+        # Estado de la Parte 2 (funciones, marcos, bucles y literales de cadena)
+        self._funcion_actual: Optional[FirmaFuncion] = None
+        self._etiqueta_retorno: Optional[str] = None
+        self._tam_locales_actual: int = 0
+        self._offsets_params_reg: Dict[int, int] = {}
+        self._pila_bucles: List[Tuple[Optional[str], str]] = []
+        self._cadenas_literales: List[Tuple[int, bytes]] = []
+        self._mapa_cadenas: Dict[str, int] = {}
+        self._offset_cadenas_actual: Optional[int] = None
 
     # ------------------------------------------------------------------
     # 5.1 API pública
     # ------------------------------------------------------------------
+
+    def generar_programa(
+        self,
+        programa: ProgramaAST,
+        tabla_semantica: Optional[TablaSimbolosSemantica] = None,
+    ) -> str:
+        """Traduce un ProgramaAST completo a texto ensamblador de Enigma-64."""
+        if tabla_semantica is not None:
+            self.tabla_semantica = tabla_semantica
+        self.visitar(programa)
+        return self.codigo_asm()
 
     def generar_expresion(self, expr: NodoAST) -> None:
         """Emite el código que evalúa expr y deja su valor en R5 (RV)."""
@@ -329,35 +406,797 @@ class GeneradorCodigoSPL(VisitanteAST):
         return self.emisor.texto()
 
     # ------------------------------------------------------------------
-    # 5.2 Puntos de extensión para la Parte 2 (Integrante 6)
+    # 5.2 Parámetros, tipos y utilidades de direccionamiento (Parte 2)
     # ------------------------------------------------------------------
 
-    def operando_parametro(self, simbolo: SimboloVariable, nodo: NodoAST) -> Tuple[str, str]:
-        """
-        Devuelve (operando_memoria, comentario) de un parámetro escalar.
+    def _offset_parametro_bp(self, simbolo: SimboloVariable, nodo: NodoAST) -> int:
+        """Desplazamiento respecto a R7/BP del parámetro dentro de la función actual."""
+        if simbolo.base_relativa == "R7/BP":
+            return simbolo.desplazamiento
+        if self._funcion_actual is None:
+            raise GeneracionPendiente(
+                f"acceso al parametro '{simbolo.nombre}': el prologo que copia R1..R4 al marco "
+                "pertenece a la Parte 2 del generador (Integrante 6)",
+                nodo,
+            )
+        offset = self._offsets_params_reg.get(simbolo.desplazamiento)
+        if offset is None:
+            offset = -(self._tam_locales_actual + TAMANO_PALABRA * (simbolo.desplazamiento + 1))
+        return offset
 
-        Los parámetros llegan en R1..R4, pero esos registros se reutilizan al
-        evaluar expresiones (y la FPU los destruye), así que el prólogo de la
-        función debe copiarlos al marco. La convención de esa copia la define
-        la Parte 2; este método debe sobrescribirse allí.
-        """
-        raise GeneracionPendiente(
-            f"acceso al parametro '{simbolo.nombre}': el prologo que copia R1..R4 al marco "
-            "pertenece a la Parte 2 del generador (Integrante 6)",
-            nodo,
+    def operando_parametro(self, simbolo: SimboloVariable, nodo: NodoAST) -> Tuple[str, str]:
+        """Devuelve (operando_memoria, comentario) relativo a R7/BP para un parámetro."""
+        k = self._offset_parametro_bp(simbolo, nodo)
+        signo = "-" if k < 0 else "+"
+        return f"[BP {signo} {abs(k)}]", f"parametro '{simbolo.nombre}' @ [BP {signo} {abs(k)}] (relativo a R7/BP)"
+
+    def _tipos_tda(self) -> Dict[str, DescriptorTipoTDA]:
+        return self.tabla_semantica.tipos if self.tabla_semantica is not None else {}
+
+    def _tipo_resuelto_de_nodo(self, nodo: NodoAST) -> TipoResuelto:
+        if isinstance(nodo, Identificador) and isinstance(nodo.simbolo, SimboloVariable):
+            return nodo.simbolo.tipo
+        if isinstance(nodo, AccesoCampo) and isinstance(nodo.simbolo, DescriptorCampo):
+            return nodo.simbolo.tipo
+        return _parsear_tipo_inferido(nodo.tipo_inferido)
+
+    def _tamano_elemento_tipo(self, tipo: TipoResuelto) -> int:
+        return tipo.tamano_elemento(self._tipos_tda())
+
+    def _sumar_constante_a_reg(self, dest: str, base: str, delta: int, comentario: str = "") -> None:
+        """Emite dest = base + delta manejando deltas fuera de 16 bits con signo."""
+        if delta == 0:
+            if dest != base:
+                self.emisor.instr(f"ADD {dest}, {base}, R0", comentario or f"{dest} = {base}")
+            elif comentario:
+                self.emisor.comentario(comentario)
+            return
+        if 0 < delta <= IMM16_MAX:
+            self.emisor.instr(f"ADDI {dest}, {base}, {_imm(delta)}", comentario)
+            return
+        if IMM16_MIN <= delta < 0:
+            # SUBI admite hasta +32767; para -32768 usamos ADDI negativo
+            if abs(delta) <= IMM16_MAX:
+                self.emisor.instr(f"SUBI {dest}, {base}, {_imm(abs(delta))}", comentario)
+            else:
+                self.emisor.instr(f"ADDI {dest}, {base}, {delta}", comentario)
+            return
+        scratch = "R4" if dest != "R4" and base != "R4" else "R3"
+        self.cargar_constante(scratch, delta, f"{scratch} = {delta}")
+        self.emisor.instr(f"ADD {dest}, {base}, {scratch}", comentario)
+
+    def _almacenar_en_global(self, reg_valor: str, direccion: int, nombre: str) -> None:
+        """Almacena reg_valor (que no debe ser R3) en la dirección global absoluta."""
+        alta = (direccion + 0x8000) >> 16
+        baja = direccion - (alta << 16)
+        desp = direccion - BASE_DATOS_GLOBAL
+        self.cargar_constante("R3", alta << 16, f"R3 = 0x{alta << 16:08X} (base de direccion)")
+        signo = "+" if baja >= 0 else "-"
+        self.emisor.instr(
+            f"STORE {reg_valor}, [R3 {signo} {abs(baja)}]",
+            f"{nombre} @ 0x{direccion:08X} (base de datos 0x{BASE_DATOS_GLOBAL:08X} + {desp}) = {reg_valor}",
         )
 
+    def _almacenar_en_bp(self, reg_valor: str, offset: int, nombre: str) -> None:
+        """Almacena reg_valor en [BP +/- offset] (relativo a R7/BP)."""
+        if IMM16_MIN <= offset <= IMM16_MAX:
+            signo = "-" if offset < 0 else "+"
+            self.emisor.instr(
+                f"STORE {reg_valor}, [BP {signo} {abs(offset)}]",
+                f"{nombre} @ [BP {signo} {abs(offset)}] (relativo a R7/BP) = {reg_valor}",
+            )
+            return
+        self._sumar_constante_a_reg("R3", "BP", offset, f"R3 = BP {offset:+d} (relativo a R7/BP)")
+        self.emisor.instr(f"STORE {reg_valor}, [R3 + 0]", f"{nombre} = {reg_valor}")
+
+    def _almacenar_en_base_mas_offset(
+        self, reg_valor: str, reg_base: str, offset: int, comentario: str = ""
+    ) -> None:
+        """Almacena reg_valor en [reg_base + offset] respetando límites de Off16."""
+        if IMM16_MIN <= offset <= IMM16_MAX:
+            signo = "-" if offset < 0 else "+"
+            self.emisor.instr(f"STORE {reg_valor}, [{reg_base} {signo} {abs(offset)}]", comentario)
+            return
+        scratch = "R4" if reg_base != "R4" and reg_valor != "R4" else "R2"
+        self.cargar_constante(scratch, offset, f"{scratch} = offset {offset}")
+        self.emisor.instr(f"ADD {scratch}, {reg_base}, {scratch}", f"{scratch} = dir efectiva")
+        self.emisor.instr(f"STORE {reg_valor}, [{scratch} + 0]", comentario)
+
+    def _emitir_direccion(self, nodo: NodoAST, reg: str = "R5") -> TipoResuelto:
+        """
+        Calcula la dirección efectiva de `nodo` (Identificador, AccesoIndice o
+        AccesoCampo) y la deja en `reg` (por defecto R5). Devuelve su TipoResuelto.
+        """
+        if isinstance(nodo, Identificador):
+            sim = nodo.simbolo
+            if not isinstance(sim, SimboloVariable):
+                raise ErrorGeneracion(f"identificador '{nodo.nombre}' sin simbolo semantico", nodo)
+            if sim.por_referencia:
+                op, com = self.operando_parametro(sim, nodo)
+                self.emisor.instr(f"LOAD {reg}, {op}", f"{reg} = dir base (por referencia) de {com}")
+            elif sim.ubicacion == "global":
+                direccion = BASE_DATOS_GLOBAL + sim.desplazamiento
+                self.cargar_constante(
+                    reg,
+                    direccion,
+                    f"{reg} = Base({nodo.nombre}) @ 0x{direccion:08X} "
+                    f"(base de datos 0x{BASE_DATOS_GLOBAL:08X} + {sim.desplazamiento})",
+                )
+            elif sim.ubicacion == "local":
+                signo = "-" if sim.desplazamiento < 0 else "+"
+                self._sumar_constante_a_reg(
+                    reg,
+                    "BP",
+                    sim.desplazamiento,
+                    f"{reg} = Base({nodo.nombre}) @ [BP {signo} {abs(sim.desplazamiento)}] (relativo a R7/BP)",
+                )
+            else:
+                k = self._offset_parametro_bp(sim, nodo)
+                signo = "-" if k < 0 else "+"
+                self._sumar_constante_a_reg(
+                    reg,
+                    "BP",
+                    k,
+                    f"{reg} = dir param '{nodo.nombre}' @ [BP {signo} {abs(k)}] (relativo a R7/BP)",
+                )
+            return sim.tipo
+
+        if isinstance(nodo, AccesoCampo):
+            t_base = self._emitir_direccion(nodo.base, "R5")
+            desc_campo: Optional[DescriptorCampo] = (
+                nodo.simbolo if isinstance(nodo.simbolo, DescriptorCampo) else None
+            )
+            if desc_campo is None and t_base.es_tda:
+                desc_tda = self._tipos_tda().get(t_base.base)
+                if desc_tda is not None:
+                    desc_campo = desc_tda.obtener_campo(nodo.campo)
+            if desc_campo is None:
+                raise ErrorGeneracion(f"campo '.{nodo.campo}' sin descriptor semantico", nodo)
+            self._sumar_constante_a_reg(
+                reg,
+                "R5",
+                desc_campo.offset,
+                f"{reg} = Base(TDA) + {desc_campo.offset} (.{nodo.campo}, relativo a instancia TDA)",
+            )
+            return desc_campo.tipo
+
+        if isinstance(nodo, AccesoIndice):
+            t_base = self._tipo_resuelto_de_nodo(nodo.base)
+            tam_elem = self._tamano_elemento_tipo(t_base)
+            self._emitir_direccion(nodo.base, "R5")
+            self.emisor.instr("PUSH R5", "preservar direccion base en pila (relativo a R6/SP)")
+            self.generar_expresion(nodo.indice)
+            self.emisor.instr("POP R3", "R3 = direccion base recuperada")
+
+            if len(t_base.dimensiones) == 2:
+                dim_c = t_base.dimensiones[1]
+                if dim_c is not None:
+                    self.cargar_constante("R4", dim_c, f"R4 = {dim_c} columnas")
+                else:
+                    self.emisor.instr("LOAD R4, [R3 - 8]", "R4 = C desde cabecera [Base - 8]")
+                self.emisor.instr("MUL R1, R5, R4", "R1 = fila * C")
+                nota_idx = "fila * C"
+            else:
+                self.emisor.instr("ADD R1, R5, R0", "R1 = indice")
+                nota_idx = "indice"
+
+            if tam_elem == 8:
+                self.emisor.instr("SHL R1, R1, 3", f"R1 = ({nota_idx}) << 3 (palabras de 8 B)")
+            else:
+                self.cargar_constante("R4", tam_elem, f"R4 = tamano elemento ({tam_elem} B)")
+                self.emisor.instr("MUL R1, R1, R4", f"R1 = ({nota_idx}) * {tam_elem}")
+
+            self.emisor.instr(
+                f"ADD {reg}, R3, R1",
+                f"{reg} = Base + desplazamiento (relativo a direccion base)",
+            )
+            return TipoResuelto(
+                base=t_base.base,
+                dimensiones=t_base.dimensiones[1:],
+                es_const=t_base.es_const,
+                clase_tda=t_base.clase_tda,
+            )
+
+        raise ErrorGeneracion(f"expresion sin direccion en memoria: '{type(nodo).__name__}'", nodo)
+
+    def _copiar_bloque_memoria(
+        self, reg_dst: str, reg_src: str, tamano_bytes: int, descripcion: str = ""
+    ) -> None:
+        """Copia un bloque alineado a 8 bytes desde [reg_src] hacia [reg_dst]."""
+        for off in range(0, tamano_bytes, TAMANO_PALABRA):
+            if IMM16_MIN <= off <= IMM16_MAX:
+                self.emisor.instr(
+                    f"LOAD R1, [{reg_src} + {off}]",
+                    f"copiar {descripcion} +{off} B (rel. a origen)",
+                )
+                self.emisor.instr(
+                    f"STORE R1, [{reg_dst} + {off}]",
+                    f"copiar {descripcion} +{off} B (rel. a destino)",
+                )
+            else:
+                self.cargar_constante("R2", off, f"R2 = offset {off}")
+                self.emisor.instr(f"ADD R1, {reg_src}, R2", "dir origen")
+                self.emisor.instr("LOAD R1, [R1 + 0]", f"leer +{off} B")
+                self.emisor.instr(f"ADD R2, {reg_dst}, R2", "dir destino")
+                self.emisor.instr("STORE R1, [R2 + 0]", f"escribir +{off} B")
+
+    def _inicializar_subcabeceras_tda(
+        self,
+        tipo_tda: TipoResuelto,
+        reg_base: str,
+        offset_base: int = 0,
+    ) -> None:
+        """Inicializa [Base - 16]=F y [Base - 8]=C de cualquier matriz anidada en un TDA."""
+        desc_tda = self._tipos_tda().get(tipo_tda.base)
+        if desc_tda is None:
+            return
+        for campo in desc_tda.campos:
+            if campo.tipo.es_matriz:
+                filas = int(campo.tipo.dimensiones[0] or 1)
+                cols = int(campo.tipo.dimensiones[1] or 1)
+                off_datos = offset_base + campo.offset
+                self.cargar_constante("R4", filas, f"cabecera {desc_tda.nombre}.{campo.nombre}: F = {filas}")
+                self._almacenar_en_base_mas_offset(
+                    "R4", reg_base, off_datos - 16,
+                    f"[{reg_base} + {off_datos - 16}] = {filas} (cabecera F)",
+                )
+                self.cargar_constante("R4", cols, f"cabecera {desc_tda.nombre}.{campo.nombre}: C = {cols}")
+                self._almacenar_en_base_mas_offset(
+                    "R4", reg_base, off_datos - 8,
+                    f"[{reg_base} + {off_datos - 8}] = {cols} (cabecera C)",
+                )
+            elif campo.tipo.es_tda and campo.tipo.es_escalar:
+                self._inicializar_subcabeceras_tda(campo.tipo, reg_base, offset_base + campo.offset)
+            elif campo.tipo.es_tda and campo.tipo.es_arreglo:
+                dim = int(campo.tipo.dimensiones[0] or 0)
+                tam_elem = self._tamano_elemento_tipo(campo.tipo)
+                for idx in range(dim):
+                    self._inicializar_subcabeceras_tda(
+                        TipoResuelto(base=campo.tipo.base, clase_tda=campo.tipo.clase_tda),
+                        reg_base,
+                        offset_base + campo.offset + idx * tam_elem,
+                    )
+
+    def _cargar_base_simbolo(self, sim: SimboloVariable, reg: str, nombre: str) -> None:
+        """Carga en reg la dirección base de una variable declarada (global o local)."""
+        if sim.ubicacion == "global":
+            direccion = BASE_DATOS_GLOBAL + sim.desplazamiento
+            self.cargar_constante(
+                reg,
+                direccion,
+                f"{reg} = Base({nombre}) @ 0x{direccion:08X} (base datos 0x{BASE_DATOS_GLOBAL:08X} + {sim.desplazamiento})",
+            )
+        else:
+            signo = "-" if sim.desplazamiento < 0 else "+"
+            self._sumar_constante_a_reg(
+                reg,
+                "BP",
+                sim.desplazamiento,
+                f"{reg} = Base({nombre}) @ [BP {signo} {abs(sim.desplazamiento)}] (relativo a R7/BP)",
+            )
+
+    def _emitir_inicializacion_variable(self, decl: Declarador, es_global: bool) -> None:
+        """Emite la inicialización en RAM/pila de una variable escalar, 1D, 2D o TDA."""
+        sim = decl.simbolo
+        if not isinstance(sim, SimboloVariable):
+            raise ErrorGeneracion(f"declarador '{decl.nombre}' sin simbolo semantico", decl)
+        tipo = sim.tipo
+
+        # 1. Escalar primitivo o string
+        if tipo.es_escalar and not tipo.es_tda:
+            if decl.inicializador is None:
+                return
+            self.generar_expresion(decl.inicializador)
+            if es_global:
+                self._almacenar_en_global("R5", BASE_DATOS_GLOBAL + sim.desplazamiento, decl.nombre)
+            else:
+                self._almacenar_en_bp("R5", sim.desplazamiento, decl.nombre)
+            return
+
+        # 2. TDA escalar: inicializar cabeceras de submatrices si las tiene
+        if tipo.es_tda and tipo.es_escalar:
+            self._cargar_base_simbolo(sim, "R3", decl.nombre)
+            self._inicializar_subcabeceras_tda(tipo, "R3")
+            if decl.inicializador is not None and not isinstance(decl.inicializador, ListaInicializadores):
+                self.emisor.instr("PUSH R3", f"preservar dir destino TDA '{decl.nombre}'")
+                self.generar_expresion(decl.inicializador)
+                self.emisor.instr("POP R3", "R3 = dir destino")
+                self.emisor.instr("ADD R4, R5, R0", "R4 = dir origen")
+                self._copiar_bloque_memoria("R3", "R4", sim.tamano_bytes, f"TDA '{decl.nombre}'")
+            return
+
+        # 3. Vector 1D
+        if tipo.es_arreglo:
+            dim0 = int(tipo.dimensiones[0] or 0)
+            tam_elem = self._tamano_elemento_tipo(tipo)
+            if tipo.es_tda:
+                self._cargar_base_simbolo(sim, "R3", decl.nombre)
+                elem_tda = TipoResuelto(base=tipo.base, clase_tda=tipo.clase_tda)
+                for idx in range(dim0):
+                    self._inicializar_subcabeceras_tda(elem_tda, "R3", idx * tam_elem)
+            if decl.inicializador is None:
+                return
+            if tipo.base == "char" and isinstance(decl.inicializador, LiteralCadena):
+                self._cargar_base_simbolo(sim, "R3", decl.nombre)
+                codigos = [ord(ch) for ch in decl.inicializador.valor] + [0]
+                for idx in range(dim0):
+                    val = codigos[idx] if idx < len(codigos) else 0
+                    self.cargar_constante("R5", val, f"'{decl.nombre}[{idx}]' = {val}")
+                    self._almacenar_en_base_mas_offset(
+                        "R5", "R3", idx * TAMANO_PALABRA,
+                        f"{decl.nombre}[{idx}] (Base + {idx * TAMANO_PALABRA})",
+                    )
+                return
+            if isinstance(decl.inicializador, ListaInicializadores):
+                elems = decl.inicializador.elementos
+                for idx in range(dim0):
+                    off = idx * tam_elem
+                    if idx < len(elems):
+                        self.generar_expresion(elems[idx])
+                        self._cargar_base_simbolo(sim, "R3", decl.nombre)
+                        if tipo.es_tda:
+                            self.emisor.instr("ADD R4, R5, R0", "R4 = dir origen TDA")
+                            self._sumar_constante_a_reg("R3", "R3", off, f"R3 = {decl.nombre}[{idx}]")
+                            self._copiar_bloque_memoria("R3", "R4", tam_elem, f"{decl.nombre}[{idx}]")
+                        else:
+                            self._almacenar_en_base_mas_offset(
+                                "R5", "R3", off,
+                                f"{decl.nombre}[{idx}] (Base + {off})",
+                            )
+                    elif not tipo.es_tda:
+                        self._cargar_base_simbolo(sim, "R3", decl.nombre)
+                        self._almacenar_en_base_mas_offset(
+                            "R0", "R3", off,
+                            f"{decl.nombre}[{idx}] = 0 (relleno)",
+                        )
+            return
+
+        # 4. Matriz 2D Row-Major (cabecera [Base - 16]=F, [Base - 8]=C)
+        if tipo.es_matriz:
+            filas = int(tipo.dimensiones[0] or 1)
+            cols = int(tipo.dimensiones[1] or 1)
+            tam_elem = self._tamano_elemento_tipo(tipo)
+            self._cargar_base_simbolo(sim, "R3", decl.nombre)
+            self.cargar_constante("R4", filas, f"cabecera {decl.nombre}: F = {filas}")
+            self.emisor.instr("STORE R4, [R3 - 16]", f"[Base({decl.nombre}) - 16] = {filas} (filas F)")
+            self.cargar_constante("R4", cols, f"cabecera {decl.nombre}: C = {cols}")
+            self.emisor.instr("STORE R4, [R3 - 8]", f"[Base({decl.nombre}) - 8] = {cols} (columnas C)")
+
+            if tipo.es_tda:
+                elem_tda = TipoResuelto(base=tipo.base, clase_tda=tipo.clase_tda)
+                for idx in range(filas * cols):
+                    self._inicializar_subcabeceras_tda(elem_tda, "R3", idx * tam_elem)
+
+            if not isinstance(decl.inicializador, ListaInicializadores):
+                return
+            filas_init = decl.inicializador.elementos
+            for i in range(filas):
+                fila_nodo = filas_init[i] if i < len(filas_init) else None
+                elems_fila = fila_nodo.elementos if isinstance(fila_nodo, ListaInicializadores) else []
+                for j in range(cols):
+                    off = (i * cols + j) * tam_elem
+                    if j < len(elems_fila):
+                        self.generar_expresion(elems_fila[j])
+                        self._cargar_base_simbolo(sim, "R3", decl.nombre)
+                        if tipo.es_tda:
+                            self.emisor.instr("ADD R4, R5, R0", "R4 = dir origen TDA")
+                            self._sumar_constante_a_reg("R3", "R3", off, f"R3 = {decl.nombre}[{i}][{j}]")
+                            self._copiar_bloque_memoria("R3", "R4", tam_elem, f"{decl.nombre}[{i}][{j}]")
+                        else:
+                            self._almacenar_en_base_mas_offset(
+                                "R5", "R3", off,
+                                f"{decl.nombre}[{i}][{j}] (Base + {off})",
+                            )
+                    elif not tipo.es_tda:
+                        self._cargar_base_simbolo(sim, "R3", decl.nombre)
+                        self._almacenar_en_base_mas_offset(
+                            "R0", "R3", off,
+                            f"{decl.nombre}[{i}][{j}] = 0 (relleno)",
+                        )
+
+    def visitar_ProgramaAST(self, nodo: ProgramaAST) -> None:
+        self.emisor.comentario("Programa SPL compilado por GeneradorCodigoSPL (Enigma-64)")
+        self.emisor.comentario(
+            f"Codigo usuario: 0x{DIRECCION_BASE_CODIGO:08X} | "
+            f"Datos globales: 0x{BASE_DATOS_GLOBAL:08X} | Pila SP: 0x{DIRECCION_PILA_INICIAL:08X}"
+        )
+        self.emisor.etiqueta("SPL_INICIO", "punto de entrada")
+        self.cargar_constante(
+            "SP", DIRECCION_PILA_INICIAL, f"SP = 0x{DIRECCION_PILA_INICIAL:08X} (tope de pila)"
+        )
+        self.emisor.instr("ADD BP, SP, R0", "BP = SP")
+
+        for decl_var in nodo.variables_globales():
+            for decl in decl_var.declaradores:
+                self._emitir_inicializacion_variable(decl, es_global=True)
+
+        self.emisor.instr("CALL SPL_INIT_CADENAS", "inicializar literales de cadena en .data")
+        self.emisor.instr("CALL FN_main", "invocar funcion principal main()")
+        self.emisor.instr("HLT", "fin de ejecucion, resultado en R5 (RV)")
+
+        for fn in nodo.funciones():
+            if not fn.es_prototipo and fn.cuerpo is not None:
+                self.visitar_DefinicionFuncion(fn)
+
+        self.emisor.etiqueta("SPL_INIT_CADENAS", "inicializacion de cadenas literales en .data")
+        for dir_cad, raw_bytes in self._cadenas_literales:
+            self.cargar_constante(
+                "R3",
+                dir_cad,
+                f"R3 = cadena @ 0x{dir_cad:08X} (base datos 0x{BASE_DATOS_GLOBAL:08X} + {dir_cad - BASE_DATOS_GLOBAL})",
+            )
+            for idx, b in enumerate(raw_bytes):
+                self.emisor.instr(f"ADDI R4, R0, {b}", f"byte '{chr(b) if 32 <= b < 127 else b}'")
+                if idx <= IMM16_MAX:
+                    self.emisor.instr(f"STB R4, [R3 + {idx}]", f"cadena[+{idx}]")
+                else:
+                    self.cargar_constante("R2", idx, f"offset {idx}")
+                    self.emisor.instr("ADD R2, R3, R2", "dir byte")
+                    self.emisor.instr("STB R4, [R2 + 0]", f"cadena[+{idx}]")
+        self.emisor.instr("RET")
+
+    def visitar_DefinicionTDA(self, nodo: DefinicionTDA) -> None:
+        return None
+
+    def visitar_DefinicionTypedef(self, nodo: DefinicionTypedef) -> None:
+        return None
+
+    def visitar_DeclaracionVariable(self, nodo: DeclaracionVariable) -> None:
+        for decl in nodo.declaradores:
+            self._emitir_inicializacion_variable(decl, es_global=False)
+
+    def visitar_DefinicionFuncion(self, nodo: DefinicionFuncion) -> None:
+        if nodo.es_prototipo or nodo.cuerpo is None:
+            return None
+        firma = nodo.simbolo if isinstance(nodo.simbolo, FirmaFuncion) else None
+        if firma is None and self.tabla_semantica is not None:
+            firma = self.tabla_semantica.funciones.get(nodo.nombre)
+        if firma is None:
+            raise ErrorGeneracion(f"funcion '{nodo.nombre}' sin firma semantica", nodo)
+
+        params_reg = [s for s in firma.simbolos_parametros if s.base_relativa == "R1..R4"]
+        max_idx_reg = max((s.desplazamiento + 1 for s in params_reg), default=0)
+        tam_respaldo = TAMANO_PALABRA * max_idx_reg
+        tam_marco = firma.tam_locales + tam_respaldo
+        if tam_marco > IMM16_MAX:
+            raise ErrorGeneracion(
+                f"el marco de pila de '{nodo.nombre}' ({tam_marco} B) excede el limite de ENTER (32767 B)",
+                nodo,
+            )
+
+        self.emisor.etiqueta(f"FN_{nodo.nombre}", f"funcion {firma.retorno} {nodo.nombre}()")
+        self.emisor.instr(
+            f"ENTER {tam_marco}",
+            f"prologo: locales={firma.tam_locales} B + respaldo params={tam_respaldo} B (rel. a R7/BP)",
+        )
+
+        prev_fn = self._funcion_actual
+        prev_etq = self._etiqueta_retorno
+        prev_tam = self._tam_locales_actual
+        prev_offsets = self._offsets_params_reg
+
+        self._funcion_actual = firma
+        self._tam_locales_actual = firma.tam_locales
+        self._etiqueta_retorno = self.emisor.nueva_etiqueta(f"RET_{nodo.nombre.upper()}")
+        self._offsets_params_reg = {
+            s.desplazamiento: -(firma.tam_locales + TAMANO_PALABRA * (s.desplazamiento + 1))
+            for s in params_reg
+        }
+
+        try:
+            for s in params_reg:
+                off = self._offsets_params_reg[s.desplazamiento]
+                reg_arg = f"R{s.desplazamiento + 1}"
+                self.emisor.instr(
+                    f"STORE {reg_arg}, [BP - {abs(off)}]",
+                    f"respaldar param '{s.nombre}' ({reg_arg}) en [BP - {abs(off)}] (relativo a R7/BP)",
+                )
+            for elem in nodo.cuerpo.elementos:
+                self.visitar(elem)
+        finally:
+            self.emisor.etiqueta(self._etiqueta_retorno, f"epilogo de {nodo.nombre}")
+            self.emisor.instr("LEAVE", "restaurar SP y BP previos")
+            self.emisor.instr("RET", "retornar al llamador (valor en R5)")
+            self._funcion_actual = prev_fn
+            self._etiqueta_retorno = prev_etq
+            self._tam_locales_actual = prev_tam
+            self._offsets_params_reg = prev_offsets
+
+    def visitar_Bloque(self, nodo: Bloque) -> None:
+        for elem in nodo.elementos:
+            self.visitar(elem)
+
+    def visitar_SentenciaVacia(self, nodo: SentenciaVacia) -> None:
+        return None
+
+    def visitar_SentenciaExpresion(self, nodo: SentenciaExpresion) -> None:
+        self.generar_expresion(nodo.expresion)
+
+    def visitar_SentenciaReturn(self, nodo: SentenciaReturn) -> None:
+        if nodo.valor is not None:
+            self.generar_expresion(nodo.valor)
+        if self._etiqueta_retorno is not None:
+            self.emisor.instr(f"JMP {self._etiqueta_retorno}", "retornar de la funcion")
+        else:
+            self.emisor.instr("LEAVE", "restaurar marco")
+            self.emisor.instr("RET", "retornar")
+
+    def visitar_Asignacion(self, nodo: Asignacion) -> None:
+        tipo_dest = self._tipo_resuelto_de_nodo(nodo.destino)
+        es_escalar_simple = (
+            isinstance(nodo.destino, Identificador)
+            and isinstance(nodo.destino.simbolo, SimboloVariable)
+            and nodo.destino.simbolo.tipo.es_escalar
+            and not nodo.destino.simbolo.tipo.es_tda
+        )
+
+        if nodo.operador == "=":
+            if tipo_dest.es_tda:
+                tam_tda = tipo_dest.tamano_bytes(self._tipos_tda())
+                self._emitir_direccion(nodo.destino, "R5")
+                self.emisor.instr("PUSH R5", "preservar dir destino TDA")
+                self.generar_expresion(nodo.valor)
+                self.emisor.instr("POP R3", "R3 = dir destino TDA")
+                self.emisor.instr("ADD R4, R5, R0", "R4 = dir origen TDA")
+                self._copiar_bloque_memoria("R3", "R4", tam_tda, f"TDA '{tipo_dest.base}'")
+                self.emisor.instr("ADD R5, R3, R0", "R5 = dir destino")
+                return
+
+            if es_escalar_simple:
+                assert isinstance(nodo.destino, Identificador)
+                self.generar_expresion(nodo.valor)
+                op_mem, com = self._operando_variable(nodo.destino, "R3")
+                self.emisor.instr(f"STORE R5, {op_mem}", f"{com} = R5")
+                return
+
+            self._emitir_direccion(nodo.destino, "R5")
+            self.emisor.instr("PUSH R5", "preservar dir destino lvalue (relativo a R6/SP)")
+            self.generar_expresion(nodo.valor)
+            self.emisor.instr("POP R3", "R3 = dir destino lvalue")
+            self.emisor.instr("STORE R5, [R3 + 0]", f"{texto_expresion(nodo.destino)} = R5")
+            return
+
+        # Asignación compuesta (+=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=)
+        op_base = MAPA_ASIGNACION_COMPUESTA[nodo.operador]
+        es_float = tipo_dest.es_flotante
+
+        if es_escalar_simple:
+            assert isinstance(nodo.destino, Identificador)
+            op_mem, com = self._operando_variable(nodo.destino, "R3")
+            self.emisor.instr(f"LOAD R1, {op_mem}", f"R1 = {com}")
+            self.emisor.instr("PUSH R1", "preservar valor actual del destino")
+            self.generar_expresion(nodo.valor)
+            self.emisor.instr("ADD R2, R5, R0", "R2 = operando derecho")
+            self.emisor.instr("POP R1", "R1 = valor actual del destino")
+            self._ejecutar_operacion_binaria_r1_r2(op_base, es_float, nodo)
+            op_mem, com = self._operando_variable(nodo.destino, "R3")
+            self.emisor.instr(f"STORE R5, {op_mem}", f"{com} {nodo.operador} ...")
+            return
+
+        self._emitir_direccion(nodo.destino, "R5")
+        self.emisor.instr("PUSH R5", "preservar dir destino")
+        self.emisor.instr("LOAD R1, [R5 + 0]", "R1 = valor actual en destino")
+        self.emisor.instr("PUSH R1", "preservar valor actual en pila")
+        self.generar_expresion(nodo.valor)
+        self.emisor.instr("ADD R2, R5, R0", "R2 = operando derecho")
+        self.emisor.instr("POP R1", "R1 = valor actual")
+        self._ejecutar_operacion_binaria_r1_r2(op_base, es_float, nodo)
+        self.emisor.instr("POP R3", "R3 = dir destino")
+        self.emisor.instr("STORE R5, [R3 + 0]", f"{texto_expresion(nodo.destino)} {nodo.operador} ...")
+
+    def visitar_IncrementoDecremento(self, nodo: IncrementoDecremento) -> None:
+        tipo_dest = self._tipo_resuelto_de_nodo(nodo.destino)
+        es_inc = nodo.operador == "++"
+        es_escalar_simple = (
+            isinstance(nodo.destino, Identificador)
+            and isinstance(nodo.destino.simbolo, SimboloVariable)
+            and nodo.destino.simbolo.tipo.es_escalar
+            and not nodo.destino.simbolo.tipo.es_tda
+        )
+
+        if es_escalar_simple and not tipo_dest.es_flotante:
+            assert isinstance(nodo.destino, Identificador)
+            op_mem, com = self._operando_variable(nodo.destino, "R3")
+            self.emisor.instr(f"LOAD R5, {op_mem}", f"R5 = {com}")
+            mnem = "ADDI" if es_inc else "SUBI"
+            self.emisor.instr(f"{mnem} R5, R5, 1", f"R5 {nodo.operador}")
+            self.emisor.instr(f"STORE R5, {op_mem}", f"{com} = R5")
+            return
+
+        if es_escalar_simple and tipo_dest.es_flotante:
+            assert isinstance(nodo.destino, Identificador)
+            op_mem, com = self._operando_variable(nodo.destino, "R3")
+            self.emisor.instr(f"LOAD R1, {op_mem}", f"R1 = {com}")
+            self.cargar_constante("R2", VALOR_FLOAT_UNO_BITS, "R2 = 1.0 IEEE 754")
+            rutina = "FADD" if es_inc else "FSUB"
+            self._llamar_fpu(rutina, comentario=f"R5 = R1 {nodo.operador[0]} 1.0")
+            op_mem, com = self._operando_variable(nodo.destino, "R3")
+            self.emisor.instr(f"STORE R5, {op_mem}", f"{com} = R5")
+            return
+
+        self._emitir_direccion(nodo.destino, "R5")
+        self.emisor.instr("PUSH R5", "preservar dir destino")
+        self.emisor.instr("LOAD R1, [R5 + 0]", "R1 = valor actual")
+        if tipo_dest.es_flotante:
+            self.cargar_constante("R2", VALOR_FLOAT_UNO_BITS, "R2 = 1.0 IEEE 754")
+            rutina = "FADD" if es_inc else "FSUB"
+            self._llamar_fpu(rutina, comentario=f"R5 = R1 {nodo.operador[0]} 1.0")
+        else:
+            mnem = "ADDI" if es_inc else "SUBI"
+            self.emisor.instr(f"{mnem} R5, R1, 1", f"R5 = R1 {nodo.operador[0]} 1")
+        self.emisor.instr("POP R3", "R3 = dir destino")
+        self.emisor.instr("STORE R5, [R3 + 0]", f"{texto_expresion(nodo.destino)}{nodo.operador}")
+
+    def visitar_SentenciaIf(self, nodo: SentenciaIf) -> None:
+        etq_else = self.emisor.nueva_etiqueta("IF_ELSE")
+        etq_fin = self.emisor.nueva_etiqueta("IF_FIN")
+        if nodo.sino is None:
+            self.generar_condicion(nodo.condicion, etq_fin)
+            self.visitar(nodo.entonces)
+            self.emisor.etiqueta(etq_fin)
+        else:
+            self.generar_condicion(nodo.condicion, etq_else)
+            self.visitar(nodo.entonces)
+            self.emisor.instr(f"JMP {etq_fin}", "fin rama then")
+            self.emisor.etiqueta(etq_else)
+            self.visitar(nodo.sino)
+            self.emisor.etiqueta(etq_fin)
+
+    def visitar_SentenciaSwitch(self, nodo: SentenciaSwitch) -> None:
+        etq_fin = self.emisor.nueva_etiqueta("SWITCH_FIN")
+        etq_default = self.emisor.nueva_etiqueta("SWITCH_DEFAULT") if nodo.defecto is not None else None
+        etiquetas_casos = [self.emisor.nueva_etiqueta("SWITCH_CASE") for _ in nodo.casos]
+
+        self.generar_expresion(nodo.expresion)
+        self.emisor.instr("ADD R1, R5, R0", "R1 = selector de switch")
+        for caso, etq in zip(nodo.casos, etiquetas_casos):
+            val_caso = caso.simbolo
+            if not isinstance(val_caso, int):
+                const = self._valor_constante(caso.valor)
+                if const is None:
+                    raise ErrorGeneracion("etiqueta case sin valor constante", caso)
+                val_caso = a_con_signo_64(const[0])
+            self.cargar_constante("R2", val_caso, f"case {val_caso}")
+            self.emisor.instr("CMP R1, R2", f"selector == {val_caso} ?")
+            self.emisor.instr(f"JZ {etq}", f"ir a case {val_caso}")
+
+        self.emisor.instr(
+            f"JMP {etq_default if etq_default is not None else etq_fin}",
+            "ningun case coincide",
+        )
+
+        self._pila_bucles.append((None, etq_fin))
+        try:
+            for caso, etq in zip(nodo.casos, etiquetas_casos):
+                self.emisor.etiqueta(etq)
+                for elem in caso.cuerpo:
+                    self.visitar(elem)
+            if nodo.defecto is not None and etq_default is not None:
+                self.emisor.etiqueta(etq_default)
+                for elem in nodo.defecto.cuerpo:
+                    self.visitar(elem)
+        finally:
+            self._pila_bucles.pop()
+
+        self.emisor.etiqueta(etq_fin)
+
+    def visitar_SentenciaWhile(self, nodo: SentenciaWhile) -> None:
+        etq_cond = self.emisor.nueva_etiqueta("WHILE_COND")
+        etq_fin = self.emisor.nueva_etiqueta("WHILE_FIN")
+        self.emisor.etiqueta(etq_cond)
+        self.generar_condicion(nodo.condicion, etq_fin)
+        self._pila_bucles.append((etq_cond, etq_fin))
+        try:
+            self.visitar(nodo.cuerpo)
+        finally:
+            self._pila_bucles.pop()
+        self.emisor.instr(f"JMP {etq_cond}", "siguiente iteracion while")
+        self.emisor.etiqueta(etq_fin)
+
+    def visitar_SentenciaDoWhile(self, nodo: SentenciaDoWhile) -> None:
+        etq_ini = self.emisor.nueva_etiqueta("DOWHILE_INI")
+        etq_cond = self.emisor.nueva_etiqueta("DOWHILE_COND")
+        etq_fin = self.emisor.nueva_etiqueta("DOWHILE_FIN")
+        self.emisor.etiqueta(etq_ini)
+        self._pila_bucles.append((etq_cond, etq_fin))
+        try:
+            self.visitar(nodo.cuerpo)
+        finally:
+            self._pila_bucles.pop()
+        self.emisor.etiqueta(etq_cond)
+        self.generar_condicion(nodo.condicion, etq_fin)
+        self.emisor.instr(f"JMP {etq_ini}", "repetir do-while")
+        self.emisor.etiqueta(etq_fin)
+
+    def visitar_SentenciaFor(self, nodo: SentenciaFor) -> None:
+        if nodo.inicial is not None:
+            self.visitar(nodo.inicial)
+        etq_cond = self.emisor.nueva_etiqueta("FOR_COND")
+        etq_paso = self.emisor.nueva_etiqueta("FOR_PASO")
+        etq_fin = self.emisor.nueva_etiqueta("FOR_FIN")
+        self.emisor.etiqueta(etq_cond)
+        if nodo.condicion is not None:
+            self.generar_condicion(nodo.condicion, etq_fin)
+        self._pila_bucles.append((etq_paso, etq_fin))
+        try:
+            self.visitar(nodo.cuerpo)
+        finally:
+            self._pila_bucles.pop()
+        self.emisor.etiqueta(etq_paso)
+        if nodo.paso is not None:
+            self.visitar(nodo.paso)
+        self.emisor.instr(f"JMP {etq_cond}", "siguiente iteracion for")
+        self.emisor.etiqueta(etq_fin)
+
+    def visitar_SentenciaBreak(self, nodo: SentenciaBreak) -> None:
+        if not self._pila_bucles:
+            raise ErrorGeneracion("'break' fuera de un bucle o switch", nodo)
+        self.emisor.instr(f"JMP {self._pila_bucles[-1][1]}", "break")
+
+    def visitar_SentenciaContinue(self, nodo: SentenciaContinue) -> None:
+        for etq_cont, _etq_brk in reversed(self._pila_bucles):
+            if etq_cont is not None:
+                self.emisor.instr(f"JMP {etq_cont}", "continue")
+                return
+        raise ErrorGeneracion("'continue' fuera de un bucle", nodo)
+
     def visitar_AccesoIndice(self, nodo: AccesoIndice) -> None:
-        raise GeneracionPendiente("acceso a vector/matriz (Parte 2, Integrante 6)", nodo)
+        tipo_res = self._emitir_direccion(nodo, "R5")
+        if tipo_res.es_escalar and not tipo_res.es_tda:
+            self.emisor.instr("LOAD R5, [R5 + 0]", f"R5 = {texto_expresion(nodo)} ({tipo_res})")
 
     def visitar_AccesoCampo(self, nodo: AccesoCampo) -> None:
-        raise GeneracionPendiente("acceso a campo de TDA (Parte 2, Integrante 6)", nodo)
+        tipo_res = self._emitir_direccion(nodo, "R5")
+        if tipo_res.es_escalar and not tipo_res.es_tda:
+            self.emisor.instr("LOAD R5, [R5 + 0]", f"R5 = {texto_expresion(nodo)} ({tipo_res})")
 
     def visitar_LlamadaFuncion(self, nodo: LlamadaFuncion) -> None:
-        raise GeneracionPendiente("llamada a funcion (Parte 2, Integrante 6)", nodo)
+        nombre = nodo.nombre
+        if nombre is None:
+            raise ErrorGeneracion("llamada indirecta no soportada", nodo)
+        if self.tabla_semantica is not None:
+            firma = self.tabla_semantica.funciones.get(nombre)
+            if firma is not None and not firma.definida and not firma.es_intrinseca:
+                raise ErrorGeneracion(
+                    f"la funcion '{nombre}' solo tiene prototipo y no esta definida",
+                    nodo,
+                )
+        args = nodo.argumentos
+        n = len(args)
+
+        if n == 1:
+            self.generar_expresion(args[0])
+            self.emisor.instr("ADD R1, R5, R0", f"R1 = arg #1 de {nombre}")
+        elif n >= 2:
+            for idx in range(n - 1, -1, -1):
+                self.generar_expresion(args[idx])
+                self.emisor.instr("PUSH R5", f"apilar arg #{idx + 1} de {nombre} (relativo a R6/SP)")
+            for reg_idx in range(1, min(4, n) + 1):
+                self.emisor.instr(f"POP R{reg_idx}", f"R{reg_idx} = arg #{reg_idx}")
+
+        self.emisor.instr(f"CALL FN_{nombre}", f"llamar {nombre}(), retorno en R5 (RV)")
+        if n > 4:
+            extra = TAMANO_PALABRA * (n - 4)
+            self._sumar_constante_a_reg("SP", "SP", extra, f"liberar {n - 4} args en pila (+{extra} B)")
 
     def visitar_LiteralCadena(self, nodo: LiteralCadena) -> None:
-        raise GeneracionPendiente("literal de cadena en la seccion de datos (Parte 2, Integrante 6)", nodo)
+        if nodo.valor in self._mapa_cadenas:
+            dir_cad = self._mapa_cadenas[nodo.valor]
+        else:
+            if self._offset_cadenas_actual is None:
+                base_off = self.tabla_semantica.tamano_datos_globales if self.tabla_semantica else 0
+                self._offset_cadenas_actual = (base_off + 7) & ~7
+            dir_cad = BASE_DATOS_GLOBAL + self._offset_cadenas_actual
+            raw_bytes = nodo.valor.encode("utf-8") + b"\x00"
+            self._cadenas_literales.append((dir_cad, raw_bytes))
+            self._mapa_cadenas[nodo.valor] = dir_cad
+            self._offset_cadenas_actual += (len(raw_bytes) + 7) & ~7
+
+        self.cargar_constante(
+            "R5",
+            dir_cad,
+            f"R5 = dir cadena @ 0x{dir_cad:08X} (base de datos 0x{BASE_DATOS_GLOBAL:08X} + {dir_cad - BASE_DATOS_GLOBAL})",
+        )
 
     def visitar_generico(self, nodo: NodoAST) -> None:
         raise GeneracionPendiente(f"generacion de '{type(nodo).__name__}' aun no implementada", nodo)
@@ -502,7 +1341,13 @@ class GeneradorCodigoSPL(VisitanteAST):
             return True
         if isinstance(nodo, Identificador) and isinstance(nodo.simbolo, SimboloVariable):
             sim = nodo.simbolo
-            return sim.tipo.es_escalar and not sim.tipo.es_tda and sim.ubicacion in ("global", "local")
+            if sim.tipo.es_escalar and not sim.tipo.es_tda and not sim.por_referencia:
+                if sim.ubicacion in ("global", "local"):
+                    return True
+                if sim.ubicacion == "parametro" and (
+                    self._funcion_actual is not None or sim.base_relativa == "R7/BP"
+                ):
+                    return True
         return False
 
     def _cargar_hoja(self, nodo: NodoAST, reg: str) -> None:
@@ -553,6 +1398,14 @@ class GeneradorCodigoSPL(VisitanteAST):
 
     def visitar_Identificador(self, nodo: Identificador) -> None:
         self._tipo(nodo)
+        sim = nodo.simbolo
+        if isinstance(sim, SimboloVariable) and (
+            sim.por_referencia or not sim.tipo.es_escalar or sim.tipo.es_tda
+        ):
+            if sim.ubicacion == "parametro" and self._funcion_actual is None and sim.base_relativa == "R1..R4":
+                self.operando_parametro(sim, nodo)
+            self._emitir_direccion(nodo, "R5")
+            return
         self._cargar_hoja(nodo, "R5")
 
     # ------------------------------------------------------------------
@@ -634,6 +1487,27 @@ class GeneradorCodigoSPL(VisitanteAST):
     # 5.8 Expresiones binarias
     # ------------------------------------------------------------------
 
+    def _ejecutar_operacion_binaria_r1_r2(self, op: str, es_float: bool, nodo: NodoAST) -> None:
+        """Ejecuta R5 = R1 <op> R2 (usado por ExpresionBinaria y Asignacion compuesta)."""
+        if es_float:
+            if op not in RUTINAS_FPU_ARITMETICAS:
+                raise ErrorGeneracion(f"operador '{op}' no definido para float", nodo)
+            rutina = RUTINAS_FPU_ARITMETICAS[op]
+            self._llamar_fpu(rutina, comentario=f"R5 = R1 {op} R2 (IEEE 754, enigma64/fpu {rutina})")
+            return
+        if op in OPERADORES_DESPLAZAMIENTO:
+            self._desplazar_r1_por_r2(op)
+            return
+        if op in OPERACIONES_ALU_RR:
+            self.emisor.instr(f"{OPERACIONES_ALU_RR[op]} R5, R1, R2", f"R5 = R1 {op} R2 (ALU 64 b)")
+            return
+        if op == "%":
+            self.emisor.instr("DIV R3, R1, R2", "R3 = R1 / R2 (truncado hacia cero)")
+            self.emisor.instr("MUL R3, R3, R2", "R3 = (R1 / R2) * R2")
+            self.emisor.instr("SUB R5, R1, R3", "R5 = R1 % R2 = R1 - (R1 / R2) * R2")
+            return
+        raise ErrorGeneracion(f"operador binario no soportado: '{op}'", nodo)
+
     def visitar_ExpresionBinaria(self, nodo: ExpresionBinaria) -> None:
         op = nodo.operador
         if op in OPERADORES_LOGICOS:
@@ -647,26 +1521,27 @@ class GeneradorCodigoSPL(VisitanteAST):
             else:
                 self._comparar_enteros(op)
             return
-        if self._es_float(nodo):
-            if op not in RUTINAS_FPU_ARITMETICAS:
-                raise ErrorGeneracion(f"operador '{op}' no definido para float", nodo)
-            self._evaluar_operandos(nodo.izquierda, nodo.derecha)
-            rutina = RUTINAS_FPU_ARITMETICAS[op]
-            self._llamar_fpu(rutina, comentario=f"R5 = R1 {op} R2 (IEEE 754, enigma64/fpu {rutina})")
-            return
-        if op in OPERADORES_DESPLAZAMIENTO:
+        if op in OPERADORES_DESPLAZAMIENTO and not self._es_float(nodo):
             self._desplazamiento(nodo)
             return
         self._evaluar_operandos(nodo.izquierda, nodo.derecha)
-        if op in OPERACIONES_ALU_RR:
-            self.emisor.instr(f"{OPERACIONES_ALU_RR[op]} R5, R1, R2", f"R5 = R1 {op} R2 (ALU 64 b)")
-            return
-        if op == "%":
-            self.emisor.instr("DIV R3, R1, R2", "R3 = R1 / R2 (truncado hacia cero)")
-            self.emisor.instr("MUL R3, R3, R2", "R3 = (R1 / R2) * R2")
-            self.emisor.instr("SUB R5, R1, R3", "R5 = R1 % R2 = R1 - (R1 / R2) * R2")
-            return
-        raise ErrorGeneracion(f"operador binario no soportado: '{op}'", nodo)
+        self._ejecutar_operacion_binaria_r1_r2(op, self._es_float(nodo), nodo)
+
+    def _desplazar_r1_por_r2(self, op: str) -> None:
+        """Emite el bucle de desplazamiento R1 = R1 (<< o >>) (R2 & 63) -> R5."""
+        mnem = "SHL" if op == "<<" else "ASR"
+        bucle = self.emisor.nueva_etiqueta("SHIFT_BUCLE")
+        fin = self.emisor.nueva_etiqueta("SHIFT_FIN")
+        self.emisor.instr("ADDI R3, R0, 63", "R3 = 63")
+        self.emisor.instr("AND R2, R2, R3", "R2 = cantidad & 63")
+        self.emisor.etiqueta(bucle, f"desplazamiento variable R1 {op} R2")
+        self.emisor.instr("CMP R2, R0", "quedan bits por desplazar?")
+        self.emisor.instr(f"JZ {fin}", "R2 == 0 -> terminar")
+        self.emisor.instr(f"{mnem} R1, R1, 1", f"R1 = R1 {op} 1")
+        self.emisor.instr("SUBI R2, R2, 1", "R2 -= 1")
+        self.emisor.instr(f"JMP {bucle}", "siguiente bit (absoluto)")
+        self.emisor.etiqueta(fin)
+        self.emisor.instr("ADD R5, R1, R0", "R5 = resultado")
 
     def _desplazamiento(self, nodo: ExpresionBinaria) -> None:
         # '>>' sobre int con signo usa ASR (desplazamiento aritmético, conserva el signo)
@@ -679,18 +1554,7 @@ class GeneradorCodigoSPL(VisitanteAST):
             return
         # La ISA solo tiene desplazamientos con inmediato: bucle de 1 bit por vuelta
         self._evaluar_operandos(nodo.izquierda, nodo.derecha)
-        bucle = self.emisor.nueva_etiqueta("SHIFT_BUCLE")
-        fin = self.emisor.nueva_etiqueta("SHIFT_FIN")
-        self.emisor.instr("ADDI R3, R0, 63", "R3 = 63")
-        self.emisor.instr("AND R2, R2, R3", "R2 = cantidad & 63")
-        self.emisor.etiqueta(bucle, f"desplazamiento variable R1 {nodo.operador} R2")
-        self.emisor.instr("CMP R2, R0", "quedan bits por desplazar?")
-        self.emisor.instr(f"JZ {fin}", "R2 == 0 -> terminar")
-        self.emisor.instr(f"{mnem} R1, R1, 1", f"R1 = R1 {nodo.operador} 1")
-        self.emisor.instr("SUBI R2, R2, 1", "R2 -= 1")
-        self.emisor.instr(f"JMP {bucle}", "siguiente bit (absoluto)")
-        self.emisor.etiqueta(fin)
-        self.emisor.instr("ADD R5, R1, R0", "R5 = resultado")
+        self._desplazar_r1_por_r2(nodo.operador)
 
     # ------------------------------------------------------------------
     # 5.9 Comparaciones
@@ -840,6 +1704,157 @@ def ensamblar_programa(asm: str, direccion_base: int = DIRECCION_BASE_CODIGO) ->
     return binario
 
 
+@dataclass
+class ResultadoEnsambladoPrograma:
+    """Resultado del ensamblado completo de un programa SPL (usuario + opcional FPU)."""
+
+    asm_usuario: str
+    asm_completo: str
+    binario_usuario: bytes
+    binario_fpu: bytes
+    direccion_base: int
+    direccion_fpu: Optional[int]
+    fpu_separada: bool
+    mapa_pc: Dict[int, int]
+    rutinas_fpu: Tuple[str, ...] = ()
+
+
+def _recolectar_etiquetas_asm(codigo_asm: str, direccion_base: int) -> Dict[str, int]:
+    """Calcula la dirección absoluta de cada etiqueta de un bloque ensamblador."""
+    simbolos: Dict[str, int] = {}
+    pc = direccion_base
+    for num_linea, linea_orig in enumerate(codigo_asm.splitlines(), 1):
+        linea = re.split(r"[#;]", linea_orig)[0].strip()
+        while ":" in linea:
+            etiqueta, linea = linea.split(":", 1)
+            etiqueta = etiqueta.strip()
+            if etiqueta:
+                simbolos[etiqueta] = pc
+            linea = linea.strip()
+        if not linea:
+            continue
+        mnemonico = linea.split(None, 1)[0].upper()
+        pc += _calcular_longitud(mnemonico, [], num_linea)
+    return simbolos
+
+
+def resolver_direcciones_fpu(
+    direccion_fpu: int = DIRECCION_BASE_FPU,
+) -> Tuple[bytes, Dict[str, int]]:
+    """Ensambla la biblioteca FPU oficial en `direccion_fpu` y devuelve (bytes, mapa_etiquetas)."""
+    from enigma64.fpu import CODIGO_FPU_ASM
+
+    binario_fpu = ensamblar(CODIGO_FPU_ASM, direccion_base=direccion_fpu)
+    etiquetas = _recolectar_etiquetas_asm(CODIGO_FPU_ASM, direccion_fpu)
+    return binario_fpu, etiquetas
+
+
+def _reemplazar_llamadas_fpu(asm_usuario: str, mapa_fpu: Dict[str, int]) -> str:
+    """Resuelve `CALL <RUTINA_FPU>` hacia direcciones absolutas manteniendo los comentarios."""
+    lineas_res: List[str] = []
+    for original in asm_usuario.splitlines():
+        m = re.match(r"^(\s*CALL\s+)([A-Za-z_][A-Za-z0-9_]*)(\s*(?:[;#].*)?)$", original)
+        if m and m.group(2) in mapa_fpu:
+            addr = mapa_fpu[m.group(2)]
+            lineas_res.append(f"{m.group(1)}0x{addr:08X}{m.group(3)}")
+        else:
+            lineas_res.append(original)
+    return "\n".join(lineas_res) + ("\n" if asm_usuario.endswith("\n") else "")
+
+
+def generar_programa_completo(
+    programa: ProgramaAST,
+    resultado_semantico: Optional[ResultadoSemantico] = None,
+    tablas_lexicas: Optional[GestorTablasSimbolos] = None,
+    tabla_semantica: Optional[TablaSimbolosSemantica] = None,
+) -> Tuple[str, Tuple[str, ...]]:
+    """
+    Genera el código ensamblador completo para un ProgramaAST anotado.
+    Devuelve (asm_usuario, rutinas_fpu_usadas_ordenadas).
+    """
+    tabla_sem = tabla_semantica or (resultado_semantico.tabla if resultado_semantico is not None else None)
+    gen = GeneradorCodigoSPL(tablas_lexicas=tablas_lexicas, tabla_semantica=tabla_sem)
+    asm = gen.generar_programa(programa, tabla_sem)
+    return asm, tuple(sorted(gen.rutinas_fpu_usadas))
+
+
+def ensamblar_programa_completo(
+    asm_usuario: str,
+    rutinas_fpu_usadas: Sequence[str] = (),
+    direccion_base: int = DIRECCION_BASE_CODIGO,
+    direccion_fpu: int = DIRECCION_BASE_FPU,
+    forzar_fpu_separada: bool = False,
+) -> ResultadoEnsambladoPrograma:
+    """
+    Ensambla un programa completo de SPL. Si usa rutinas FPU y la unión contigua
+    supera BASE_DATOS_GLOBAL (0x00201000), ubica automáticamente la biblioteca FPU
+    en `direccion_fpu` (0x00300000) y resuelve las llamadas CALL hacia esa base.
+    """
+    rutinas = tuple(sorted(set(rutinas_fpu_usadas)))
+    if not rutinas:
+        binario_usr = ensamblar_programa(asm_usuario, direccion_base=direccion_base)
+        return ResultadoEnsambladoPrograma(
+            asm_usuario=asm_usuario,
+            asm_completo=asm_usuario,
+            binario_usuario=binario_usr,
+            binario_fpu=b"",
+            direccion_base=direccion_base,
+            direccion_fpu=None,
+            fpu_separada=False,
+            mapa_pc=mapa_pc_a_linea(asm_usuario, direccion_base),
+            rutinas_fpu=(),
+        )
+
+    from enigma64.fpu import CODIGO_FPU_ASM
+
+    usadas = ", ".join(rutinas)
+    asm_unido = (
+        f"{asm_usuario.rstrip()}\n\n"
+        f"; ===== Biblioteca FPU IEEE 754 (enigma64/fpu/) - rutinas usadas: {usadas} =====\n"
+        f"{CODIGO_FPU_ASM}"
+    )
+
+    if not forzar_fpu_separada:
+        binario_unido = ensamblar(asm_unido, direccion_base=direccion_base)
+        if not (direccion_base < BASE_DATOS_GLOBAL < direccion_base + len(binario_unido)):
+            return ResultadoEnsambladoPrograma(
+                asm_usuario=asm_usuario,
+                asm_completo=asm_unido,
+                binario_usuario=binario_unido,
+                binario_fpu=b"",
+                direccion_base=direccion_base,
+                direccion_fpu=None,
+                fpu_separada=False,
+                mapa_pc=mapa_pc_a_linea(asm_unido, direccion_base),
+                rutinas_fpu=rutinas,
+            )
+
+    # Ubicar la biblioteca FPU en direccion_fpu (0x00300000) para preservar 0x00201000
+    binario_fpu, etiquetas_fpu = resolver_direcciones_fpu(direccion_fpu)
+    if direccion_fpu + len(binario_fpu) > DIRECCION_PILA_INICIAL:
+        raise ErrorGeneracion(
+            f"la biblioteca FPU en 0x{direccion_fpu:08X} invade la pila en 0x{DIRECCION_PILA_INICIAL:08X}"
+        )
+    asm_resuelto = _reemplazar_llamadas_fpu(asm_usuario, etiquetas_fpu)
+    binario_usr = ensamblar_programa(asm_resuelto, direccion_base=direccion_base)
+    asm_comp = (
+        f"{asm_usuario.rstrip()}\n\n"
+        f"; ===== Biblioteca FPU IEEE 754 residente en 0x{direccion_fpu:08X} "
+        f"({len(binario_fpu)} B) - rutinas usadas: {usadas} =====\n"
+    )
+    return ResultadoEnsambladoPrograma(
+        asm_usuario=asm_resuelto,
+        asm_completo=asm_comp,
+        binario_usuario=binario_usr,
+        binario_fpu=binario_fpu,
+        direccion_base=direccion_base,
+        direccion_fpu=direccion_fpu,
+        fpu_separada=True,
+        mapa_pc=mapa_pc_a_linea(asm_resuelto, direccion_base),
+        rutinas_fpu=rutinas,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 7. Compilación de una expresión SPL con sus declaraciones globales
 # ---------------------------------------------------------------------------
@@ -985,12 +2000,13 @@ def compilar_expresion_spl(
     if resultado.errores:
         return resultado
 
-    sentencia = next(n for n in ast.recorrer() if isinstance(n, SentenciaExpresion))
+    fn_env = next(fn for fn in ast.funciones() if fn.nombre == _ENVOLTORIO)
+    sentencia = next(n for n in fn_env.cuerpo.elementos if isinstance(n, SentenciaExpresion))
     expr = sentencia.expresion
     resultado.tipo = expr.tipo_inferido or ""
 
     # Globales escalares con su valor inicial constante (si lo tienen)
-    auxiliar = GeneradorCodigoSPL(tablas_lexicas=parser.tablas)
+    auxiliar = GeneradorCodigoSPL(tablas_lexicas=parser.tablas, tabla_semantica=semantico.tabla)
     for decl in (n for n in ast.recorrer() if isinstance(n, Declarador)):
         sim = decl.simbolo
         if not (isinstance(sim, SimboloVariable) and sim.ubicacion == "global"):
@@ -1009,8 +2025,26 @@ def compilar_expresion_spl(
             desplazamiento=sim.desplazamiento, valor_inicial=inicial, es_const=sim.es_const,
         ))
 
+    funciones_aux = [fn for fn in ast.funciones() if fn.nombre != _ENVOLTORIO and fn.cuerpo is not None]
     try:
-        asm = generar_programa_expresion(expr, parser.tablas)
+        gen = GeneradorCodigoSPL(tablas_lexicas=parser.tablas, tabla_semantica=semantico.tabla)
+        e = gen.emisor
+        e.comentario("Programa SPL generado por GeneradorCodigoSPL (Integrante 5)")
+        e.comentario(f"Codigo de usuario desde 0x{DIRECCION_BASE_CODIGO:08X}")
+        e.etiqueta("SPL_INICIO")
+        gen.cargar_constante("SP", DIRECCION_PILA_INICIAL, f"SP = 0x{DIRECCION_PILA_INICIAL:08X} (tope de pila)")
+        e.instr("ADD BP, SP, R0", "BP = SP")
+        gen.generar_expresion(expr)
+        e.instr("HLT", "resultado en R5 (RV)")
+        for fn in funciones_aux:
+            gen.visitar_DefinicionFuncion(fn)
+        asm = gen.codigo_asm()
+        if gen.rutinas_fpu_usadas:
+            from enigma64.fpu import CODIGO_FPU_ASM
+
+            usadas = ", ".join(sorted(gen.rutinas_fpu_usadas))
+            asm += f"\n; ===== Biblioteca FPU IEEE 754 (enigma64/fpu/) - rutinas usadas: {usadas} =====\n"
+            asm += CODIGO_FPU_ASM
         binario = ensamblar_programa(asm, direccion_base)
     except ErrorGeneracion as exc:
         resultado.errores.append(("generador", exc.linea, exc.mensaje))
@@ -1262,6 +2296,7 @@ __all__ = [
     "resumir_traza",
     "main",
     "DIRECCION_BASE_CODIGO",
+    "DIRECCION_BASE_FPU",
     "DIRECCION_PILA_INICIAL",
     "RUTINAS_FPU_ARITMETICAS",
     "RUTINA_FCMP",
@@ -1272,6 +2307,7 @@ __all__ = [
     "LineaASM",
     "EmisorASM",
     "GeneradorCodigoSPL",
+    "ResultadoEnsambladoPrograma",
     "MASK64",
     "a_con_signo_64",
     "descomponer_constante_64",
@@ -1279,7 +2315,10 @@ __all__ = [
     "bits_a_float",
     "texto_expresion",
     "generar_programa_expresion",
+    "generar_programa_completo",
+    "resolver_direcciones_fpu",
     "ensamblar_programa",
+    "ensamblar_programa_completo",
 ]
 
 

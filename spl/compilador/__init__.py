@@ -97,11 +97,22 @@ from spl.compilador.semantico import (
     TipoResuelto,
 )
 
-# Generador de código (Integrante 5): importación diferida para que
+# Generador de código y Fachada (Taller 02 - Integrantes 5 y 6): importación diferida para que
 # `python -m spl.compilador.generador` no cargue el módulo dos veces.
 _NOMBRES_GENERADOR = frozenset({
+    "DIRECCION_BASE_FPU",
     "EmisorASM", "ErrorGeneracion", "GeneracionPendiente", "GeneradorCodigoSPL",
-    "generar_programa_expresion", "compilar_expresion_spl", "CompilacionExpresion",
+    "ResultadoEnsambladoPrograma", "generar_programa_expresion", "generar_programa_completo",
+    "resolver_direcciones_fpu", "ensamblar_programa", "ensamblar_programa_completo",
+    "compilar_expresion_spl", "CompilacionExpresion",
+})
+
+_NOMBRES_FACHADA = frozenset({
+    "CompiladorSPL",
+    "ErrorCompilacion",
+    "PasoEjecucionCPU",
+    "ResultadoCompilacion",
+    "ResultadoEjecucion",
 })
 
 
@@ -110,6 +121,10 @@ def __getattr__(nombre):
         from spl.compilador import generador
 
         return getattr(generador, nombre)
+    if nombre in _NOMBRES_FACHADA:
+        from spl.compilador import compilador
+
+        return getattr(compilador, nombre)
     raise AttributeError(f"module 'spl.compilador' has no attribute {nombre!r}")
 
 __all__ = [
@@ -197,12 +212,24 @@ __all__ = [
     "FirmaFuncion",
     "TablaAmbitos",
     "TablaSimbolosSemantica",
-    # Generador de Código Parte 1: expresiones, ALU y FPU IEEE 754 (Taller 02 - Integrante 5)
+    # Generador de Código Parte 1 y 2 (Taller 02 - Integrantes 5 y 6)
+    "DIRECCION_BASE_FPU",
     "EmisorASM",
     "ErrorGeneracion",
     "GeneracionPendiente",
     "GeneradorCodigoSPL",
+    "ResultadoEnsambladoPrograma",
     "generar_programa_expresion",
+    "generar_programa_completo",
+    "resolver_direcciones_fpu",
+    "ensamblar_programa",
+    "ensamblar_programa_completo",
     "compilar_expresion_spl",
     "CompilacionExpresion",
+    # Fachada CompiladorSPL (Taller 02 - Integrante 6)
+    "CompiladorSPL",
+    "ErrorCompilacion",
+    "PasoEjecucionCPU",
+    "ResultadoCompilacion",
+    "ResultadoEjecucion",
 ]
