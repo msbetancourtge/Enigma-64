@@ -1,0 +1,56 @@
+/* ============================================================================
+ * Programa 3: Ordenamiento y Busqueda Binaria sobre Arreglo 1D
+ * Taller # 02 — Compilador SPL para Enigma-64 (Literal f - Integrante 7)
+ * Constructos: arreglo 1D int datos[8], while anidados, swap, busqueda binaria
+ * ============================================================================ */
+
+#define N_ELEM 8
+#define OBJETIVO 23
+
+int datos[8];
+int indice_encontrado = 0;
+
+function int main() {
+    datos[0] = 42;
+    datos[1] = 15;
+    datos[2] = 8;
+    datos[3] = 99;
+    datos[4] = 23;
+    datos[5] = 4;
+    datos[6] = 16;
+    datos[7] = 50;
+
+    // Ordenamiento burbuja con bucles while anidados
+    int i = 0;
+    while (i < N_ELEM - 1) {
+        int j = 0;
+        while (j < N_ELEM - 1 - i) {
+            if (datos[j] > datos[j + 1]) {
+                int tmp = datos[j];
+                datos[j] = datos[j + 1];
+                datos[j + 1] = tmp;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    // Busqueda binaria del valor OBJETIVO (23) en el arreglo ordenado
+    int izq = 0;
+    int der = N_ELEM - 1;
+    int encontrado = -1;
+    while (izq <= der) {
+        int med = (izq + der) / 2;
+        if (datos[med] == OBJETIVO) {
+            encontrado = med;
+            break;
+        } else if (datos[med] < OBJETIVO) {
+            izq = med + 1;
+        } else {
+            der = med - 1;
+        }
+    }
+
+    indice_encontrado = encontrado;
+    return encontrado;
+}

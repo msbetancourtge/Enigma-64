@@ -1,0 +1,37 @@
+/* ============================================================================
+ * Programa 2: Raiz cuadrada por Newton-Raphson en punto flotante IEEE 754
+ * Taller # 02 — Compilador SPL para Enigma-64 (Literal f - Integrante 7)
+ * Constructos: float IEEE 754, coercion int->float, for, break, FPU (FADD..FCMP)
+ * ============================================================================ */
+
+#define MAX_ITER 20
+
+float raiz_25 = 0.0;
+float raiz_2 = 0.0;
+
+function float raiz_newton(float s) {
+    float x = s * 0.5;
+    float tol = 1.0e-12;
+    int k = 0;
+
+    for (k = 0; k < MAX_ITER; k++) {
+        float sig = 0.5 * (x + s / x);
+        float diff = sig - x;
+        if (diff < 0.0) {
+            diff = 0.0 - diff;
+        }
+        x = sig;
+        if (diff < tol) {
+            break;
+        }
+    }
+    return x;
+}
+
+function float main() {
+    int entrada_entera = 25;
+    float s1 = entrada_entera;
+    raiz_25 = raiz_newton(s1);
+    raiz_2 = raiz_newton(2.0);
+    return raiz_25;
+}

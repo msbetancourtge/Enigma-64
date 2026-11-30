@@ -1,0 +1,35 @@
+/* ============================================================================
+ * Programa 1 (Obligatorio): Algoritmo de Euclides MCD(a, b)
+ * Taller # 02 — Compilador SPL para Enigma-64 (Literal f - Integrante 7)
+ * Constructos: #define, funcion tipada, while, modulo (%), if-then-else, RAM global
+ * ============================================================================ */
+
+#define NUM_A 1071
+#define NUM_B 462
+
+int resultado_mcd = 0;
+int resultado_mcd2 = 0;
+
+function int mcd(int a, int b) {
+    while (b != 0) {
+        int r = a % b;
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+function int main() {
+    int r1 = mcd(NUM_A, NUM_B);
+    int r2 = mcd(48, 18);
+
+    if (r1 == 21 && r2 == 6) then {
+        resultado_mcd = r1;
+        resultado_mcd2 = r2;
+    } else {
+        resultado_mcd = 0;
+        resultado_mcd2 = 0;
+    }
+
+    return resultado_mcd;
+}
