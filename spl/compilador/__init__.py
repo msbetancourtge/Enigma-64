@@ -81,7 +81,7 @@ from spl.compilador.lexer import (
 from spl.compilador.ast_nodos import NodoAST, ProgramaAST, VisitanteAST, formatear_ast
 from spl.compilador.parser import CompiladorParser, ErrorSintactico
 from spl.compilador.semantico import (
-    BASE_DATOS_GLOBAL,
+    SIMBOLO_DATOS,
     TAMANO_CABECERA_MATRIZ,
     TAMANO_PALABRA,
     AnalizadorSemantico,
@@ -100,10 +100,9 @@ from spl.compilador.semantico import (
 # Generador de código y Fachada (Taller 02 - Integrantes 5 y 6): importación diferida para que
 # `python -m spl.compilador.generador` no cargue el módulo dos veces.
 _NOMBRES_GENERADOR = frozenset({
-    "DIRECCION_BASE_FPU",
     "EmisorASM", "ErrorGeneracion", "GeneracionPendiente", "GeneradorCodigoSPL",
     "ResultadoEnsambladoPrograma", "generar_programa_expresion", "generar_programa_completo",
-    "resolver_direcciones_fpu", "ensamblar_programa", "ensamblar_programa_completo",
+    "ensamblar_programa", "ensamblar_programa_completo",
     "compilar_expresion_spl", "CompilacionExpresion",
 })
 
@@ -198,7 +197,7 @@ __all__ = [
     "CompiladorParser",
     "ErrorSintactico",
     # Analizador Semántico (Taller 02 - Integrante 4)
-    "BASE_DATOS_GLOBAL",
+    "SIMBOLO_DATOS",
     "TAMANO_PALABRA",
     "TAMANO_CABECERA_MATRIZ",
     "AnalizadorSemantico",
@@ -213,7 +212,6 @@ __all__ = [
     "TablaAmbitos",
     "TablaSimbolosSemantica",
     # Generador de Código Parte 1 y 2 (Taller 02 - Integrantes 5 y 6)
-    "DIRECCION_BASE_FPU",
     "EmisorASM",
     "ErrorGeneracion",
     "GeneracionPendiente",
@@ -221,7 +219,6 @@ __all__ = [
     "ResultadoEnsambladoPrograma",
     "generar_programa_expresion",
     "generar_programa_completo",
-    "resolver_direcciones_fpu",
     "ensamblar_programa",
     "ensamblar_programa_completo",
     "compilar_expresion_spl",

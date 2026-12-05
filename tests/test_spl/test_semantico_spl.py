@@ -9,7 +9,7 @@ Cubre:
    de TDA (MatrizTransformacion = 168 B, RegistroSensor = 40 B), TDA anidados y recursión por valor.
 4. Alias typedef: expansión, composición de dimensiones a la derecha y límite de 2 dimensiones.
 5. Variables escalares, vectores 1D y matrices 2D: dimensiones constantes, inferencia de
-   dimensión abierta, const inmutable, offsets globales (base 0x00201000) y locales ([BP - k]).
+   dimensión abierta, const inmutable, offsets globales (relativos a DATOS) y locales ([BP - k]).
 6. Funciones, prototipos, main(), parámetros por valor/referencia, return y ENTER tam_locales.
 7. Control de flujo: if/then/else, switch (constantes negativas y duplicadas), while, do-while,
    for con ámbito propio, break y continue dentro/fuera de contexto.
@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from spl.compilador import (
-    BASE_DATOS_GLOBAL,
+    SIMBOLO_DATOS,
     AnalizadorSemantico,
     CompiladorParser,
     DescriptorCampo,
@@ -317,7 +317,7 @@ class TestTypedef:
 # ===========================================================================
 
 class TestVariablesAmbitosYMemoria:
-    def test_offsets_globales_relativos_a_0x00201000(self):
+    def test_offsets_globales_relativos_a_datos(self):
         codigo = """
         int a = 1;
         float b = 2.0;
@@ -328,9 +328,9 @@ class TestVariablesAmbitosYMemoria:
         assert res.exito
         glob = {s.nombre: s for s in res.tabla.globales_ordenados}
         assert glob["a"].ubicacion == "global"
-        assert glob["a"].base_relativa == f"0x{BASE_DATOS_GLOBAL:08X}"
+        assert glob["a"].base_relativa == SIMBOLO_DATOS
         assert glob["a"].desplazamiento == 0
-        assert glob["a"].direccion_absoluta == BASE_DATOS_GLOBAL
+        assert glob["a"].referencia_relativa() == "[DATOS + 0] (relativo a la zona de datos)"
         assert glob["b"].desplazamiento == 8
         assert glob["v"].desplazamiento == 16
         assert glob["v"].tamano_bytes == 32
@@ -753,7 +753,7 @@ class TestIntegracionEscenariosReales:
         assert res.exito, res.errores
         informe = res.tabla.generar_informe()
         assert "resultado_global" in informe
-        assert "0x00201000" in informe
+        assert "relativo al simbolo DATOS" in informe
         assert "mcd" in informe
 
     def test_programa2_newton_ieee754_completo(self):

@@ -16,14 +16,14 @@ from __future__ import annotations
 import math
 import random
 import struct
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 import pytest
 
 from enigma64.cpu import CPU, DivisionPorCero, _INSTRUCTIONS
 from enigma64.memoria import RAMMemory
 from enigma64.registros import BancoRegistros
-from spl.compilador import AnalizadorSemantico, CompiladorParser, BASE_DATOS_GLOBAL
+from spl.compilador import AnalizadorSemantico, CompiladorParser
 from spl.compilador.ast_nodos import Identificador, LiteralEntero, SentenciaReturn
 from spl.compilador.generador import (
     DIRECCION_BASE_CODIGO,
@@ -37,6 +37,7 @@ from spl.compilador.generador import (
     bits_a_float,
     descomponer_constante_64,
     ensamblar_programa,
+    ensamblar_programa_completo,
     float_a_bits,
     generar_programa_expresion,
 )
@@ -63,14 +64,16 @@ def compilar_expresion(expr: str, tipo: str, globales: str = "", locales: str = 
     return ret.valor, parser.tablas, resultado.tabla.funciones["probe"]
 
 
-def ejecutar_asm(asm: str, memoria: Optional[Dict[int, int]] = None) -> CPU:
-    binario = ensamblar_programa(asm)
+def ejecutar_asm(asm: str, memoria: Optional[Dict[object, int]] = None) -> CPU:
+    ens = ensamblar_programa_completo(asm)   # modulo reubicable enlazado en 0x00200000
     ram = RAMMemory()
     banco = BancoRegistros()
     cpu = CPU(ram=ram, banco=banco)
-    for i, byte in enumerate(binario):
-        ram.mem_write(DIRECCION_BASE_CODIGO + i, byte, 1, check_alignment=False)
+    for i, byte in enumerate(ens.binario_usuario):
+        ram.mem_write(ens.direccion_base + i, byte, 1, check_alignment=False)
     for direccion, valor in (memoria or {}).items():
+        if isinstance(direccion, tuple):   # ("DATOS", desplazamiento): global del programa
+            direccion = ens.direccion_datos + direccion[1]
         ram.mem_write(direccion, valor & MASK64, 8)
     cpu.banco.pc = DIRECCION_BASE_CODIGO
     cpu.ejecutar(max_ciclos=20_000_000)
@@ -97,8 +100,9 @@ def f64(valor: float) -> int:
     return float_a_bits(valor)
 
 
-def global_(desplazamiento: int) -> int:
-    return BASE_DATOS_GLOBAL + desplazamiento
+def global_(desplazamiento: int) -> Tuple[str, int]:
+    """Global DATOS + desplazamiento; ejecutar_asm la resuelve con la dirección que fijó el enlazador."""
+    return ("DATOS", desplazamiento)
 
 
 # Tras SP = BP = 0x00400000, ENTER deja BP en 0x00400000 - 8
@@ -403,7 +407,7 @@ class TestTrazabilidad:
     def test_globales_indican_su_base(self):
         nodo, tablas, _ = compilar_expresion("k", "int", "int j; int k;")
         asm = generar_programa_expresion(nodo, tablas)
-        assert "k @ 0x00201008 (base de datos 0x00201000 + 8)" in asm
+        assert "LA R5, DATOS+8" in asm and "k @ DATOS + 8" in asm
 
     def test_locales_indican_bp(self):
         nodo, tablas, firma = compilar_expresion("x", "int", locales="int x;")
@@ -464,10 +468,16 @@ class TestErroresYPendientes:
         with pytest.raises(GeneracionPendiente, match="prologo"):
             GeneradorCodigoSPL(parser.tablas).generar_expresion(ret.valor)
 
-    def test_codigo_que_invade_la_seccion_de_datos(self):
-        asm = "ADD R1, R1, R1\n" * 1400   # 4200 B > 0x1000
-        with pytest.raises(ErrorGeneracion, match="invade"):
-            ensamblar_programa(asm)
+    def test_mas_de_4_kib_de_codigo_ya_no_choca_con_los_datos(self):
+        asm = "SPL_INICIO:\n" + "ADD R1, R1, R1\n" * 1400 + "HLT\n.bss DATOS, 16\n"   # 4201 B > 0x1000
+        ens = ensamblar_programa_completo(asm)
+        assert len(ens.binario_usuario) == 4201
+        assert ens.direccion_datos == DIRECCION_BASE_CODIGO + 4208   # tras el codigo, alineada a 8
+
+    def test_imagen_que_invade_la_pila(self):
+        asm = "ADD R1, R1, R1\n" * 1400   # 4200 B cargados 2 KiB antes del SP inicial
+        with pytest.raises(ErrorGeneracion, match="invade la pila"):
+            ensamblar_programa_completo(asm, (), DIRECCION_PILA_INICIAL - 0x800)
 
 
 # ---------------------------------------------------------------------------
@@ -494,11 +504,18 @@ class TestCompilacionConContexto:
     @pytest.mark.parametrize("expr, decl, etapa", [
         ("x +* 1", "int x;", "sintactico"),
         ("y + 1", "int x;", "semantico"),
-        ("1.0 + " + " + ".join(["a"] * 110), "float a;", "generador"),
     ])
     def test_errores_por_etapa(self, expr, decl, etapa):
         c = compilar_expresion_spl(expr, decl)
         assert not c.ok and c.errores[0][0] == etapa
+
+    def test_imagen_que_no_cabe_antes_de_la_pila_es_error_del_generador(self):
+        c = compilar_expresion_spl("1.0 + a", "float a;", direccion_base=DIRECCION_PILA_INICIAL - 0x100)
+        assert not c.ok and c.errores[0][0] == "generador" and "invade la pila" in c.errores[0][2]
+
+    def test_mas_de_4_kib_con_fpu_compila(self):
+        c = compilar_expresion_spl("1.0 + " + " + ".join(["a"] * 110), "float a;")
+        assert c.ok and len(c.binario) > 0x1000 and c.direccion_datos >= c.direccion_base + len(c.binario)
 
     def test_error_en_la_expresion_no_reporta_la_linea_del_envoltorio(self):
         c = compilar_expresion_spl("y + 1", "int x;\nint z;")
@@ -511,14 +528,14 @@ class TestCompilacionConContexto:
     def test_globales_con_valor_inicial(self):
         c = compilar_expresion_spl("g + k", "float g = 4; int k = -3; float h;")
         g, k, h = c.globales
-        assert (g.nombre, g.direccion, bits_a_float(g.valor_inicial)) == ("g", global_(0), 4.0)
-        assert (k.direccion, a_con_signo_64(k.valor_inicial)) == (global_(8), -3)
+        assert (g.nombre, g.direccion, bits_a_float(g.valor_inicial)) == ("g", c.direccion_datos, 4.0)
+        assert (k.direccion, a_con_signo_64(k.valor_inicial)) == (c.direccion_datos + 8, -3)
         assert h.valor_inicial is None
 
     def test_los_valores_del_usuario_reemplazan_al_inicializador(self):
         c = compilar_expresion_spl("g + k", "float g = 4.0; int k = 3;")
         memoria = valores_iniciales(c, {"k": "0x10", "g": "-0.5"})
-        assert memoria[global_(8)] == 16 and bits_a_float(memoria[global_(0)]) == -0.5
+        assert memoria[c.direccion_datos + 8] == 16 and bits_a_float(memoria[c.direccion_datos]) == -0.5
         assert ejecutar_en_cpu(c, {"k": 10})[0] == 14.0
 
     def test_mapa_pc_coincide_con_el_binario(self):

@@ -5,7 +5,7 @@ global/local, arreglos 1D, matrices 2D Row-Major, TDA, cadenas y control de fluj
 
 Cada programa se compila desde texto fuente SPL real a través de:
   CompiladorParser -> AnalizadorSemantico -> generar_programa_completo
-  -> ensamblar_programa_completo -> RAMMemory + CPU Enigma-64.
+  -> ensamblar_programa_completo (modulo reubicable + enlazador) -> CargadorEnigma + CPU Enigma-64.
 """
 
 from __future__ import annotations
@@ -17,8 +17,6 @@ import pytest
 from enigma64 import CPU, BancoRegistros, CargadorEnigma, RAMMemory
 from enigma64.registros import MASK64
 from spl.compilador import (
-    BASE_DATOS_GLOBAL,
-    DIRECCION_BASE_FPU,
     AnalizadorSemantico,
     CompiladorParser,
     compilar_expresion_spl,
@@ -26,7 +24,6 @@ from spl.compilador import (
     generar_programa_completo,
 )
 from spl.compilador.generador import (
-    DIRECCION_BASE_CODIGO,
     ErrorGeneracion,
     a_con_signo_64,
     bits_a_float,
@@ -37,7 +34,6 @@ from spl.compilador.generador import (
 def compilar_y_ejecutar_spl(
     fuente: str,
     tipo_retorno: str = "int",
-    forzar_fpu_separada: bool = False,
     max_ciclos: int = 2_000_000,
 ):
     """Compila un programa SPL completo y lo ejecuta en la CPU de Enigma-64."""
@@ -50,28 +46,14 @@ def compilar_y_ejecutar_spl(
     assert sem.exito, sem.errores
 
     asm_usr, rutinas = generar_programa_completo(ast, sem, parser.tablas)
-    ens = ensamblar_programa_completo(
-        asm_usr, rutinas, forzar_fpu_separada=forzar_fpu_separada
-    )
+    ens = ensamblar_programa_completo(asm_usr, rutinas)
 
     ram = RAMMemory()
     banco = BancoRegistros()
     cpu = CPU(ram=ram, banco=banco)
     cargador = CargadorEnigma(ram=ram, banco=banco, cpu=cpu)
 
-    cargador.cargar_bytes(
-        ens.binario_usuario,
-        direccion_destino=ens.direccion_base,
-        configurar_cpu=True,
-    )
-    if ens.fpu_separada and ens.binario_fpu and ens.direccion_fpu is not None:
-        cargador.cargar_bytes(
-            ens.binario_fpu,
-            direccion_destino=ens.direccion_fpu,
-            configurar_cpu=False,
-        )
-        banco.pc = ens.direccion_base
-        banco.escribir_nombre("R5", ens.direccion_base)
+    cargador.cargar_binario(ens.enlace.binario, configurar_cpu=True)
 
     cpu.ejecutar(max_ciclos=max_ciclos)
     assert cpu.detenido, "La CPU no alcanzo HLT dentro del limite de ciclos"
@@ -121,7 +103,7 @@ class TestFuncionesYPila:
         }
         """
         # mezcla(3.0, 4.0, 0.5) = 3.0*2.0 + 4.0 - 0.5 = 9.5
-        valor, *_ = compilar_y_ejecutar_spl(fuente, tipo_retorno="float", forzar_fpu_separada=True)
+        valor, *_ = compilar_y_ejecutar_spl(fuente, tipo_retorno="float")
         assert valor == 9.5
 
     def test_recursion_euclides_y_factorial(self):
@@ -172,10 +154,10 @@ class TestVariablesYAsignaciones:
             return g_res;
         }
         """
-        valor, _, _, ram, sem, _ = compilar_y_ejecutar_spl(fuente)
+        valor, _, _, ram, sem, ens = compilar_y_ejecutar_spl(fuente)
         assert valor == 142
         sim_res = sem.tabla.ambitos.buscar("g_res")
-        dato_ram, _ = ram.mem_read(BASE_DATOS_GLOBAL + sim_res.desplazamiento, 8)
+        dato_ram, _ = ram.mem_read(ens.direccion_datos + sim_res.desplazamiento, 8)
         assert a_con_signo_64(dato_ram) == 142
 
     def test_asignaciones_compuestas_y_inc_dec_int_y_float(self):
@@ -202,7 +184,7 @@ class TestVariablesYAsignaciones:
         # a: 10 -> 15 -> 12 -> 24 -> 6 -> 2 -> 3 -> 4 -> 3 -> 12 -> 6
         # f: 2.5 -> 4.0 -> 8.0 -> 9.0
         # f + a = 15.0
-        valor, *_ = compilar_y_ejecutar_spl(fuente, tipo_retorno="float", forzar_fpu_separada=True)
+        valor, *_ = compilar_y_ejecutar_spl(fuente, tipo_retorno="float")
         assert valor == 15.0
 
 
@@ -323,10 +305,10 @@ class TestArreglosYMatrices:
             return buscar(datos, 8, 23);
         }
         """
-        valor, _, _, ram, sem, _ = compilar_y_ejecutar_spl(fuente)
+        valor, _, _, ram, sem, ens = compilar_y_ejecutar_spl(fuente)
         assert valor == 4
         sim_datos = sem.tabla.ambitos.buscar("datos")
-        base = BASE_DATOS_GLOBAL + sim_datos.desplazamiento
+        base = ens.direccion_datos + sim_datos.desplazamiento
         ordenado = [ram.mem_read(base + i * 8, 8)[0] for i in range(8)]
         assert ordenado == [4, 8, 15, 16, 23, 42, 50, 99]
 
@@ -354,10 +336,10 @@ class TestArreglosYMatrices:
         }
         """
         # C = [[16, 20], [13, 25]], Tr(C) = 41
-        valor, _, _, ram, sem, _ = compilar_y_ejecutar_spl(fuente)
+        valor, _, _, ram, sem, ens = compilar_y_ejecutar_spl(fuente)
         assert valor == 41
         sim_c = sem.tabla.ambitos.buscar("C")
-        base_c = BASE_DATOS_GLOBAL + sim_c.desplazamiento
+        base_c = ens.direccion_datos + sim_c.desplazamiento
         assert ram.mem_read(base_c - 16, 8)[0] == 2
         assert ram.mem_read(base_c - 8, 8)[0] == 2
         assert [ram.mem_read(base_c + k * 8, 8)[0] for k in range(4)] == [16, 20, 13, 25]
@@ -372,10 +354,10 @@ class TestArreglosYMatrices:
             return sumar_extremos(saludo);
         }
         """
-        valor, _, _, ram, sem, _ = compilar_y_ejecutar_spl(fuente)
+        valor, _, _, ram, sem, ens = compilar_y_ejecutar_spl(fuente)
         assert valor == ord("h") + ord("a")
         sim_sal = sem.tabla.ambitos.buscar("saludo")
-        base = BASE_DATOS_GLOBAL + sim_sal.desplazamiento
+        base = ens.direccion_datos + sim_sal.desplazamiento
         assert [ram.mem_read(base + i * 8, 8)[0] for i in range(5)] == [
             ord("h"), ord("o"), ord("l"), ord("a"), 0
         ]
@@ -407,7 +389,7 @@ class TestArreglosYMatrices:
         )
         cpu.ejecutar(max_ciclos=50_000)
         dir_cad = banco.leer(5)
-        assert dir_cad == BASE_DATOS_GLOBAL + 8
+        assert dir_cad == ens.direccion_datos + 8
         leido = bytes(ram.mem_read(dir_cad + i, 1, check_alignment=False)[0] for i in range(4))
         assert leido == b"SPL\x00"
 
@@ -454,13 +436,9 @@ class TestTDAs:
             return regs[0].resultado + regs[1].resultado;
         }
         """
-        valor, r5, _, _, _, ens = compilar_y_ejecutar_spl(
-            fuente, tipo_retorno="float", forzar_fpu_separada=True
-        )
+        valor, r5, _, _, _, ens = compilar_y_ejecutar_spl(fuente, tipo_retorno="float")
         assert valor == 40.5
         assert r5 == float_a_bits(40.5)
-        assert ens.fpu_separada
-        assert ens.direccion_fpu == DIRECCION_BASE_FPU
 
     def test_tda_copia_y_matriz_interna(self):
         fuente = """
@@ -504,10 +482,10 @@ class TestFPUProgramasCompletos:
             fuente, tipo_retorno="float", max_ciclos=5_000_000
         )
         assert math.isclose(valor, 5.0 + math.sqrt(2.0), rel_tol=1e-12)
-        assert len(ens.binario_usuario) <= BASE_DATOS_GLOBAL - DIRECCION_BASE_CODIGO
+        assert ens.direccion_datos >= ens.direccion_base + len(ens.binario_usuario)
 
-    def test_fpu_se_separa_automaticamente_cuando_excede_4kib(self):
-        # Un programa con varias llamadas FPU que sobrepasa 4096 B al unirle la FPU (3141 B)
+    def test_programa_de_mas_de_4kib_con_fpu_se_enlaza_contiguo(self):
+        # Programa + FPU (3141 B) superan 4096 B: el enlazador pone DATOS detras del codigo
         pasos = "\n".join(f"acc = acc + 0.25 * {i + 1};" for i in range(25))
         fuente = f"""
         float calc(float x) {{
@@ -524,9 +502,8 @@ class TestFPUProgramasCompletos:
             fuente, tipo_retorno="float", max_ciclos=5_000_000
         )
         assert valor == 82.25
-        assert ens.fpu_separada
-        assert ens.direccion_fpu == DIRECCION_BASE_FPU
-        assert len(ens.binario_usuario) <= BASE_DATOS_GLOBAL - DIRECCION_BASE_CODIGO
+        assert len(ens.binario_usuario) > 0x1000
+        assert ens.direccion_datos >= ens.direccion_base + len(ens.binario_usuario)
 
 
 class TestAnotacionesBasesRelativas:
@@ -552,7 +529,7 @@ class TestAnotacionesBasesRelativas:
         asm, _ = generar_programa_completo(ast, sem, parser.tablas)
 
         assert "relativo a R7/BP" in asm
-        assert "base de datos 0x00201000" in asm
+        assert "@ DATOS + " in asm and "LA R" in asm and ".bss DATOS" in asm
         assert "relativo a instancia TDA" in asm
         assert "REL16" in asm and "relativo al PC siguiente: P + 3" in asm
 

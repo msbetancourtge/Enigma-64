@@ -5,14 +5,28 @@ Soporta mnemónicos oficiales, registros R0..R7 (incluyendo alias RV, SP, BP),
 etiquetas de salto, saltos condicionales relativos (JZ, JNZ, etc.), saltos
 absolutos (JMP, CALL), literales en decimal y hexadecimal (0x...), y cálculo
 automático de direcciones y offsets relativos Big-Endian.
+
+Dos salidas:
+  - ensamblar(): bytes absolutos para una dirección base fija.
+  - ensamblar_modulo(): ModuloObjeto reubicable (spl.enlazador) con la sección
+    .text, los símbolos y las marcas ABS32 (JMP/CALL) y HI16/LO16 (LA) que el
+    enlazador resuelve en la dirección de carga que elija.
+
+Pseudoinstrucción LA Rd, simbolo[+N]: carga una dirección de 32 bits con
+ADDI Rd, R0, hi · SHL Rd, Rd, 16 · ADDI Rd, Rd, lo (12 bytes).
+Directiva .bss NOMBRE, TAMAÑO (solo en ensamblar_modulo): reserva una zona en
+cero de TAMAÑO bytes, alineada a 8, cuyo inicio es el símbolo NOMBRE.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 from .registros import CODIGO_POR_NOMBRE
+
+if TYPE_CHECKING:  # solo para anotaciones: evita el ciclo enigma64 <-> spl
+    from spl.enlazador.objeto import ModuloObjeto
 
 
 class ErrorEnsamblador(Exception):
@@ -43,19 +57,48 @@ def _parse_reg(reg_str: str) -> int:
     return REGISTROS_VALIDOS[nombre]
 
 
+SALTOS_RELATIVOS = ("JZ", "JNZ", "JC", "JNC", "JN", "JP", "JV", "JNV")
+_RE_SIMBOLO_SUMANDO = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:([+-])\s*(\S+))?$")
+
+# (pc, mnemonico, operandos, linea original, numero de linea)
+Instruccion = Tuple[int, str, List[str], str, int]
+
+
 def ensamblar(codigo_asm: str, direccion_base: int = 0x00200000) -> bytes:
     """
     Ensambla una cadena de código fuente en ensamblador de Enigma-64
     y devuelve los bytes binarios correspondientes.
     """
-    lineas = codigo_asm.splitlines()
+    simbolos, instrucciones_limpias, reservas = _primera_pasada(codigo_asm, direccion_base)
+    if reservas:
+        raise ErrorEnsamblador(
+            f"La directiva .bss (linea {reservas[0][2]}) necesita el enlazador: use ensamblar_modulo()"
+        )
 
-    # Primera pasada: Recolectar etiquetas y calcular longitudes de instrucciones
+    # Segunda pasada: Generar código máquina
+    salida = bytearray()
+    for pc_inst, mnemonico, ops, _linea_orig, _num_linea in instrucciones_limpias:
+        bytes_inst = _ensamblar_instruccion(
+            pc_inst, mnemonico, ops, simbolos, direccion_base
+        )
+        salida.extend(bytes_inst)
+
+    return bytes(salida)
+
+
+def _primera_pasada(
+    codigo_asm: str, direccion_base: int
+) -> Tuple[Dict[str, int], List[Instruccion], List[Tuple[str, int, int]]]:
+    """
+    Recolecta etiquetas y longitudes. Devuelve (simbolos, instrucciones, reservas),
+    donde cada reserva .bss es (nombre, tamano, numero de linea).
+    """
     simbolos: Dict[str, int] = {}
-    instrucciones_limpias: List[Tuple[int, str, List[str], str]] = []
+    instrucciones_limpias: List[Instruccion] = []
+    reservas: List[Tuple[str, int, int]] = []
     pc = direccion_base
 
-    for num_linea, linea_orig in enumerate(lineas, 1):
+    for num_linea, linea_orig in enumerate(codigo_asm.splitlines(), 1):
         # Remover comentarios (# o ;)
         linea = re.split(r"[#;]", linea_orig)[0].strip()
         if not linea:
@@ -83,46 +126,78 @@ def ensamblar(codigo_asm: str, direccion_base: int = 0x00200000) -> bytes:
         partes = linea.split(None, 1)
         mnemonico = partes[0].upper()
         ops_str = partes[1] if len(partes) > 1 else ""
+        ops = _separar_operandos(ops_str)
 
-        # Separar operandos por coma respetando corchetes [...]
-        ops: List[str] = []
-        if ops_str:
-            tokens = []
-            actual = []
-            en_corchete = False
-            for ch in ops_str:
-                if ch == "[":
-                    en_corchete = True
-                    actual.append(ch)
-                elif ch == "]":
-                    en_corchete = False
-                    actual.append(ch)
-                elif ch == "," and not en_corchete:
-                    tokens.append("".join(actual).strip())
-                    actual = []
-                else:
-                    actual.append(ch)
-            if actual:
-                tokens.append("".join(actual).strip())
-            ops = tokens
+        if mnemonico.startswith("."):
+            reservas.append(_leer_directiva(mnemonico, ops, num_linea))
+            continue
 
         # Determinar longitud de la instrucción
         longitud = _calcular_longitud(mnemonico, ops, num_linea)
-        instrucciones_limpias.append((pc, mnemonico, ops, linea_orig))
+        instrucciones_limpias.append((pc, mnemonico, ops, linea_orig, num_linea))
         pc += longitud
 
-    # Segunda pasada: Generar código máquina
-    salida = bytearray()
-    for pc_inst, mnemonico, ops, linea_orig in instrucciones_limpias:
-        bytes_inst = _ensamblar_instruccion(
-            pc_inst, mnemonico, ops, simbolos, direccion_base
-        )
-        salida.extend(bytes_inst)
+    return simbolos, instrucciones_limpias, reservas
 
-    return bytes(salida)
+
+def _separar_operandos(ops_str: str) -> List[str]:
+    """Separa operandos por coma respetando corchetes [...]."""
+    if not ops_str:
+        return []
+    tokens = []
+    actual = []
+    en_corchete = False
+    for ch in ops_str:
+        if ch == "[":
+            en_corchete = True
+            actual.append(ch)
+        elif ch == "]":
+            en_corchete = False
+            actual.append(ch)
+        elif ch == "," and not en_corchete:
+            tokens.append("".join(actual).strip())
+            actual = []
+        else:
+            actual.append(ch)
+    if actual:
+        tokens.append("".join(actual).strip())
+    return tokens
+
+
+def _leer_directiva(directiva: str, ops: List[str], num_linea: int) -> Tuple[str, int, int]:
+    """Única directiva: .bss NOMBRE, TAMANO."""
+    if directiva != ".BSS":
+        raise ErrorEnsamblador(f"Directiva desconocida '{directiva.lower()}' en línea {num_linea}")
+    if len(ops) != 2 or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", ops[0]):
+        raise ErrorEnsamblador(f"Sintaxis: .bss NOMBRE, TAMANO (línea {num_linea})")
+    try:
+        tamano = _parse_int(ops[1])
+    except ValueError:
+        raise ErrorEnsamblador(f"Tamaño de .bss inválido '{ops[1]}' en línea {num_linea}") from None
+    if tamano < 0:
+        raise ErrorEnsamblador(f"Tamaño de .bss negativo en línea {num_linea}")
+    return ops[0], tamano, num_linea
+
+
+def _simbolo_y_sumando(texto: str) -> Tuple[Optional[str], int]:
+    """'DATOS+16' -> ('DATOS', 16); 'FADD' -> ('FADD', 0); '0x00300000' -> (None, 0x00300000)."""
+    texto = texto.strip()
+    m = _RE_SIMBOLO_SUMANDO.match(texto)
+    if m is None:
+        return None, _parse_int(texto)
+    sumando = 0
+    if m.group(2):
+        sumando = _parse_int(m.group(3))
+        if m.group(2) == "-":
+            sumando = -sumando
+    return m.group(1), sumando
 
 
 def _calcular_longitud(mnemonico: str, ops: List[str], num_linea: int) -> int:
+    if mnemonico.startswith("."):
+        return 0  # directiva: no ocupa bytes en .text
+    if mnemonico == "LA":
+        return 12
     if mnemonico in ("HLT", "RET", "LEAVE", "EI", "DI", "IRET"):
         return 1
     if mnemonico in ("INC", "DEC", "NOT", "PUSH", "POP", "CALLR", "JMPR"):
@@ -255,6 +330,27 @@ def _ensamblar_instruccion(
         imm_u16 = imm & 0xFFFF
         return bytes([0x4F, 0x00, (imm_u16 >> 8) & 0xFF, imm_u16 & 0xFF])
 
+    # Pseudoinstrucción LA (12 bytes): ADDI Rd, R0, hi · SHL Rd, Rd, 16 · ADDI Rd, Rd, lo.
+    # hi lleva el ajuste +0x8000 porque ADDI extiende el signo de lo (igual que HI16/LO16).
+    if mnemonico == "LA":
+        if len(ops) != 2:
+            raise ErrorEnsamblador(f"Sintaxis: LA Rd, simbolo[+N] (se recibio '{', '.join(ops)}')")
+        simbolo, sumando = _simbolo_y_sumando(ops[1])
+        if simbolo is None:
+            valor = sumando
+        elif simbolo in simbolos:
+            valor = simbolos[simbolo] + sumando
+        else:
+            raise ErrorEnsamblador(f"LA a '{simbolo}', que no esta definido")
+        hi = ((valor + 0x8000) >> 16) & 0xFFFF
+        lo = valor & 0xFFFF
+        rd = ops[0]
+        return (
+            _ensamblar_instruccion(pc_inst, "ADDI", [rd, "R0", str(hi)], simbolos, direccion_base)
+            + _ensamblar_instruccion(pc_inst + 4, "SHL", [rd, rd, "16"], simbolos, direccion_base)
+            + _ensamblar_instruccion(pc_inst + 8, "ADDI", [rd, rd, str(lo)], simbolos, direccion_base)
+        )
+
     # Formato ABSOLUTE (5 bytes): opcode, addr32 (4 bytes big endian)
     if mnemonico in ("JMP", "CALL"):
         opcodes = {"JMP": 0x40, "CALL": 0x4A}
@@ -292,3 +388,128 @@ def _parse_mem_interior(interior: str, simbolos: Dict[str, int]) -> Tuple[int, i
     else:
         rs1 = _parse_reg(interior)
         return rs1, 0
+
+
+def _desplazamiento_de_memoria(operando: str) -> str:
+    """'[R1 + 8]' -> '8'; '[R1 - x]' -> 'x'; '[R1]' -> ''."""
+    interior = operando.strip()[1:-1]
+    for signo in ("+", "-"):
+        if signo in interior:
+            return interior.split(signo, 1)[1].strip()
+    return ""
+
+
+def ensamblar_modulo(
+    codigo_asm: str,
+    nombre: str = "programa",
+    exportar: Sequence[str] = (),
+    entrada: Optional[str] = "SPL_INICIO",
+) -> "ModuloObjeto":
+    """
+    Ensambla `codigo_asm` como un módulo objeto reubicable para el enlazador.
+
+    - Las direcciones se cuentan desde 0 (offsets dentro de .text).
+    - Cada etiqueta es un símbolo local; las de `exportar` son globales.
+    - Un nombre que el código usa y no define es una importación (otro módulo lo define).
+    - JMP/CALL a un símbolo llevan una marca ABS32; LA lleva el par HI16/LO16.
+    - Los saltos condicionales son relativos al PC: no se reubican, pero su
+      destino debe estar en el mismo módulo.
+    - Cada `.bss NOMBRE, TAMANO` reserva una zona en cero en la sección .bss y
+      exporta NOMBRE.
+    """
+    from spl.enlazador.objeto import (
+        LIGADURA_GLOBAL,
+        LIGADURA_LOCAL,
+        PERM_EJECUCION,
+        PERM_ESCRITURA,
+        PERM_LECTURA,
+        REUB_ABS32,
+        REUB_HI16,
+        REUB_LO16,
+        SECCION_INDEFINIDA,
+        SECCION_VACIA,
+        SIMBOLO_DATO,
+        MarcaReubicacion,
+        ModuloObjeto,
+        SeccionObjeto,
+        SimboloObjeto,
+    )
+
+    simbolos, instrucciones, reservas = _primera_pasada(codigo_asm, 0)
+    for nombre_exp in exportar:
+        if nombre_exp not in simbolos:
+            raise ErrorEnsamblador(f"Se exporta '{nombre_exp}', que el modulo '{nombre}' no define")
+
+    # Reservas .bss: cada una alineada a 8 dentro de una sola sección
+    offsets_bss: Dict[str, int] = {}
+    tam_bss = 0
+    for nombre_res, tamano, num_linea in reservas:
+        if nombre_res in simbolos or nombre_res in offsets_bss:
+            raise ErrorEnsamblador(f"Simbolo duplicado '{nombre_res}' en la línea {num_linea}")
+        offsets_bss[nombre_res] = tam_bss
+        tam_bss += (tamano + 7) & ~7
+
+    nombres: List[str] = list(simbolos) + list(offsets_bss)
+
+    def indice(simbolo: str) -> int:
+        if simbolo not in nombres:
+            nombres.append(simbolo)  # importación
+        return nombres.index(simbolo)
+
+    marcas: List[MarcaReubicacion] = []
+    salida = bytearray()
+    for pc, mnemonico, ops, _linea_orig, num_linea in instrucciones:
+        if mnemonico in ("JMP", "CALL"):
+            simbolo, sumando = _simbolo_y_sumando(ops[0])
+            if simbolo is not None:
+                marcas.append(MarcaReubicacion(0, pc + 1, REUB_ABS32, indice(simbolo), sumando))
+                ops = ["0"]
+        elif mnemonico == "LA" and len(ops) == 2:
+            simbolo, sumando = _simbolo_y_sumando(ops[1])
+            if simbolo is not None:
+                i = indice(simbolo)
+                marcas.append(MarcaReubicacion(0, pc + 2, REUB_HI16, i, sumando))
+                marcas.append(MarcaReubicacion(0, pc + 10, REUB_LO16, i, sumando))
+                ops = [ops[0], "0"]
+        elif mnemonico in SALTOS_RELATIVOS:
+            destino = ops[0].strip() if ops else ""
+            if _RE_SIMBOLO_SUMANDO.match(destino) and destino not in simbolos:
+                raise ErrorEnsamblador(
+                    f"{mnemonico} a '{destino}' (línea {num_linea}): un salto condicional es relativo "
+                    f"al PC y su destino debe estar en el mismo modulo"
+                )
+        elif mnemonico in ("ADDI", "SUBI", "SHL", "SHR", "ASR") and len(ops) == 3 and ops[2].strip() in simbolos:
+            raise ErrorEnsamblador(
+                f"Etiqueta '{ops[2].strip()}' como inmediato (línea {num_linea}): no se puede reubicar "
+                f"en 16 bits; use LA"
+            )
+        elif mnemonico in ("LOAD", "STORE", "LDB", "STB") and len(ops) == 2 and (
+            _desplazamiento_de_memoria(ops[1]) in simbolos
+        ):
+            raise ErrorEnsamblador(
+                f"Etiqueta como desplazamiento de memoria (línea {num_linea}): no se puede reubicar; use LA"
+            )
+        salida.extend(_ensamblar_instruccion(pc, mnemonico, ops, simbolos, 0))
+
+    secciones = [SeccionObjeto(".text", bytes(salida), PERM_LECTURA | PERM_EJECUCION)]
+    if reservas:
+        secciones.append(
+            SeccionObjeto(".bss", b"", PERM_LECTURA | PERM_ESCRITURA, 8, SECCION_VACIA, tam_bss)
+        )
+
+    def simbolo_objeto(n: str) -> SimboloObjeto:
+        if n in simbolos:
+            return SimboloObjeto(n, 0, simbolos[n], LIGADURA_GLOBAL if n in exportar else LIGADURA_LOCAL)
+        if n in offsets_bss:
+            return SimboloObjeto(n, 1, offsets_bss[n], LIGADURA_GLOBAL, SIMBOLO_DATO)
+        return SimboloObjeto(n, SECCION_INDEFINIDA, 0, LIGADURA_GLOBAL)
+
+    modulo = ModuloObjeto(
+        nombre,
+        secciones,
+        [simbolo_objeto(n) for n in nombres],
+        marcas,
+        entrada=(0, simbolos[entrada]) if entrada is not None and entrada in simbolos else None,
+    )
+    modulo.validar()
+    return modulo

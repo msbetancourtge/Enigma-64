@@ -18,7 +18,7 @@ from typing import Optional, Sequence
 
 from spl.compilador.compilador import CompiladorSPL
 from spl.compilador.lexer import CompiladorLexer
-from spl.compilador.semantico import BASE_DATOS_GLOBAL
+from spl.compilador.semantico import SIMBOLO_DATOS
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -184,10 +184,9 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
             salida.write("\n")
 
     fpu_info = ", ".join(comp.rutinas_fpu) or "ninguna"
-    fpu_modo = f" (residente en 0x{comp.direccion_fpu:08X})" if comp.fpu_separada and comp.direccion_fpu else ""
     salida.write(
-        f"; retorno main: {comp.tipo_retorno} | codigo usuario: {len(comp.binario_usuario)} B "
-        f"en 0x{comp.direccion_base:08X} | FPU: {fpu_info}{fpu_modo}\n"
+        f"; retorno main: {comp.tipo_retorno} | codigo enlazado: {len(comp.binario_usuario)} B "
+        f"en 0x{comp.direccion_base:08X} | {SIMBOLO_DATOS} en 0x{comp.direccion_datos:08X} | FPU: {fpu_info}\n"
     )
     for g in comp.globales:
         salida.write(
@@ -230,7 +229,7 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
     )
     for nombre, tipo_g, dir_abs, val_g in res_ej.globales_en_ram:
         salida.write(
-            f";   RAM[0x{dir_abs:08X}] (base 0x{BASE_DATOS_GLOBAL:08X} + {dir_abs - BASE_DATOS_GLOBAL}) "
+            f";   RAM[0x{dir_abs:08X}] ({SIMBOLO_DATOS} 0x{comp.direccion_datos:08X} + {dir_abs - comp.direccion_datos}) "
             f"{tipo_g} {nombre} = {val_g}\n"
         )
     return 0

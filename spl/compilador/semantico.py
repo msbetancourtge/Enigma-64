@@ -10,7 +10,8 @@ Contrato de entrada y salida (Matriz de Modularidad, etapa 4):
     2. Resolución de tipos primitivos, alias (typedef) y Tipos de Datos Abstractos
        (struct / tda) con cálculo de layouts y offsets alineados a 8 bytes.
     3. Asignación de memoria lógica relativa:
-       - Globales: desplazamiento positivo relativo a BASE_DATOS_GLOBAL (0x00201000).
+       - Globales: desplazamiento positivo relativo al simbolo DATOS, la zona .bss
+         que el enlazador ubica tras el codigo (direccion final conocida al enlazar).
        - Locales: desplazamiento negativo [BP - k] relativo a R7/BP (para ENTER).
        - Parámetros: argumentos 1..4 en R1..R4; 5.º en adelante en [BP + 16 + 8*(i-4)].
        - Campos de TDA: offset positivo relativo a Base(instancia).
@@ -80,7 +81,7 @@ from spl.compilador.tablas import GestorTablasSimbolos
 # Constantes arquitectónicas de memoria para Enigma-64
 # ---------------------------------------------------------------------------
 
-BASE_DATOS_GLOBAL: int = 0x00201000
+SIMBOLO_DATOS: str = "DATOS"  # inicio de la zona de globales (.bss), lo ubica el enlazador
 TAMANO_PALABRA: int = 8
 TAMANO_CABECERA_MATRIZ: int = 16  # [Base - 16] = F, [Base - 8] = C
 
@@ -312,7 +313,7 @@ class SimboloVariable:
     es_const: bool
     ubicacion: str          # 'global' | 'local' | 'parametro'
     desplazamiento: int     # offset respecto a base_relativa (o índice 0..3 en R1..R4)
-    base_relativa: str      # '0x00201000' | 'R7/BP' | 'R1..R4'
+    base_relativa: str      # 'DATOS' | 'R7/BP' | 'R1..R4'
     tamano_bytes: int
     offset_cabecera: Optional[int] = None
     por_referencia: bool = False
@@ -320,18 +321,9 @@ class SimboloVariable:
     linea: int = 0
     columna: int = 0
 
-    @property
-    def direccion_absoluta(self) -> Optional[int]:
-        if self.ubicacion == "global":
-            return BASE_DATOS_GLOBAL + self.desplazamiento
-        return None
-
     def referencia_relativa(self) -> str:
         if self.ubicacion == "global":
-            return (
-                f"0x{BASE_DATOS_GLOBAL + self.desplazamiento:08X} "
-                f"(base 0x{BASE_DATOS_GLOBAL:08X} + {self.desplazamiento})"
-            )
+            return f"[{SIMBOLO_DATOS} + {self.desplazamiento}] (relativo a la zona de datos)"
         if self.ubicacion == "local":
             signo = "-" if self.desplazamiento < 0 else "+"
             return f"[BP {signo} {abs(self.desplazamiento)}] (relativo a R7/BP)"
@@ -426,7 +418,7 @@ class TablaSimbolosSemantica:
                     )
 
         lineas.append(
-            f"\n* Variables Globales (.data relativo a 0x{BASE_DATOS_GLOBAL:08X}, "
+            f"\n* Variables Globales (.bss relativo al simbolo {SIMBOLO_DATOS}, "
             f"total = {self.tamano_datos_globales} bytes):"
         )
         if not self.globales_ordenados:
@@ -1025,7 +1017,7 @@ class AnalizadorSemantico(VisitanteAST):
         tam = tipo_var.tamano_bytes(self.tabla.tipos)
         if self.tabla.ambitos.es_global:
             ubicacion = "global"
-            base_relativa = f"0x{BASE_DATOS_GLOBAL:08X}"
+            base_relativa = SIMBOLO_DATOS
             if tipo_var.es_matriz:
                 offset_cab = self.tabla.tamano_datos_globales
                 desplazamiento = offset_cab + TAMANO_CABECERA_MATRIZ

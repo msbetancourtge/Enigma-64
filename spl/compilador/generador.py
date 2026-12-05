@@ -14,7 +14,11 @@ Contrato de entrada y salida (Matriz de Modularidad, etapa 5):
   del ISA de Enigma-64. Las operaciones float se traducen a CALL hacia las
   subrutinas reales de enigma64/fpu/.
 - Salida: texto programa.asm con comentarios de trazabilidad (línea fuente,
-  base de cada dirección relativa y desplazamiento REL16 de cada salto).
+  base de cada dirección relativa y desplazamiento REL16 de cada salto). El
+  texto es un módulo reubicable: las globales y las cadenas se direccionan con
+  LA Rd, DATOS+desplazamiento y la zona se declara con `.bss DATOS, tamaño`;
+  ensamblar_programa_completo lo ensambla como ModuloObjeto y el enlazador lo
+  ubica (con la FPU como segundo módulo) en la dirección de carga elegida.
 
 Convención de evaluación y ABI de Enigma-64:
 - R0 = 0 cableado; R1..R4 = argumentos 1..4 (y temporales de expresión);
@@ -33,7 +37,7 @@ import struct
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
-from enigma64.ensamblador import _calcular_longitud, ensamblar
+from enigma64.ensamblador import _calcular_longitud, ensamblar_modulo
 from spl.compilador.ast_nodos import (
     AccesoCampo,
     AccesoIndice,
@@ -74,8 +78,8 @@ from spl.compilador.ast_nodos import (
     VisitanteAST,
 )
 from spl.compilador.semantico import (
-    BASE_DATOS_GLOBAL,
     MAPA_ASIGNACION_COMPUESTA,
+    SIMBOLO_DATOS,
     TAMANO_CABECERA_MATRIZ,
     TAMANO_PALABRA,
     DescriptorCampo,
@@ -87,13 +91,13 @@ from spl.compilador.semantico import (
     TipoResuelto,
 )
 from spl.compilador.tablas import GestorTablasSimbolos
+from spl.enlazador.enlace import EnlazadorEnigma, ResultadoEnlace
 
 # ---------------------------------------------------------------------------
 # 1. Constantes de la arquitectura y del ABI
 # ---------------------------------------------------------------------------
 
-DIRECCION_BASE_CODIGO: int = 0x00200000
-DIRECCION_BASE_FPU: int = 0x00300000
+DIRECCION_BASE_CODIGO: int = 0x00200000   # direccion de carga por defecto (el programa es reubicable)
 DIRECCION_PILA_INICIAL: int = 0x00400000
 MASK64: int = (1 << 64) - 1
 BIT_SIGNO_64: int = 1 << 63
@@ -465,16 +469,16 @@ class GeneradorCodigoSPL(VisitanteAST):
         self.cargar_constante(scratch, delta, f"{scratch} = {delta}")
         self.emisor.instr(f"ADD {dest}, {base}, {scratch}", comentario)
 
-    def _almacenar_en_global(self, reg_valor: str, direccion: int, nombre: str) -> None:
-        """Almacena reg_valor (que no debe ser R3) en la dirección global absoluta."""
-        alta = (direccion + 0x8000) >> 16
-        baja = direccion - (alta << 16)
-        desp = direccion - BASE_DATOS_GLOBAL
-        self.cargar_constante("R3", alta << 16, f"R3 = 0x{alta << 16:08X} (base de direccion)")
-        signo = "+" if baja >= 0 else "-"
+    def _cargar_direccion_datos(self, reg: str, desplazamiento: int, comentario: str = "") -> None:
+        """reg = DATOS + desplazamiento (LA: el enlazador fija la dirección final)."""
+        self.emisor.instr(f"LA {reg}, {SIMBOLO_DATOS}+{desplazamiento}", comentario)
+
+    def _almacenar_en_global(self, reg_valor: str, desplazamiento: int, nombre: str) -> None:
+        """Almacena reg_valor (que no debe ser R3) en la global DATOS + desplazamiento."""
+        self._cargar_direccion_datos("R3", desplazamiento, f"R3 = dir de {nombre} (reubicable)")
         self.emisor.instr(
-            f"STORE {reg_valor}, [R3 {signo} {abs(baja)}]",
-            f"{nombre} @ 0x{direccion:08X} (base de datos 0x{BASE_DATOS_GLOBAL:08X} + {desp}) = {reg_valor}",
+            f"STORE {reg_valor}, [R3 + 0]",
+            f"{nombre} @ {SIMBOLO_DATOS} + {desplazamiento} = {reg_valor}",
         )
 
     def _almacenar_en_bp(self, reg_valor: str, offset: int, nombre: str) -> None:
@@ -515,12 +519,10 @@ class GeneradorCodigoSPL(VisitanteAST):
                 op, com = self.operando_parametro(sim, nodo)
                 self.emisor.instr(f"LOAD {reg}, {op}", f"{reg} = dir base (por referencia) de {com}")
             elif sim.ubicacion == "global":
-                direccion = BASE_DATOS_GLOBAL + sim.desplazamiento
-                self.cargar_constante(
+                self._cargar_direccion_datos(
                     reg,
-                    direccion,
-                    f"{reg} = Base({nodo.nombre}) @ 0x{direccion:08X} "
-                    f"(base de datos 0x{BASE_DATOS_GLOBAL:08X} + {sim.desplazamiento})",
+                    sim.desplazamiento,
+                    f"{reg} = Base({nodo.nombre}) @ {SIMBOLO_DATOS} + {sim.desplazamiento}",
                 )
             elif sim.ubicacion == "local":
                 signo = "-" if sim.desplazamiento < 0 else "+"
@@ -660,11 +662,8 @@ class GeneradorCodigoSPL(VisitanteAST):
     def _cargar_base_simbolo(self, sim: SimboloVariable, reg: str, nombre: str) -> None:
         """Carga en reg la dirección base de una variable declarada (global o local)."""
         if sim.ubicacion == "global":
-            direccion = BASE_DATOS_GLOBAL + sim.desplazamiento
-            self.cargar_constante(
-                reg,
-                direccion,
-                f"{reg} = Base({nombre}) @ 0x{direccion:08X} (base datos 0x{BASE_DATOS_GLOBAL:08X} + {sim.desplazamiento})",
+            self._cargar_direccion_datos(
+                reg, sim.desplazamiento, f"{reg} = Base({nombre}) @ {SIMBOLO_DATOS} + {sim.desplazamiento}"
             )
         else:
             signo = "-" if sim.desplazamiento < 0 else "+"
@@ -688,7 +687,7 @@ class GeneradorCodigoSPL(VisitanteAST):
                 return
             self.generar_expresion(decl.inicializador)
             if es_global:
-                self._almacenar_en_global("R5", BASE_DATOS_GLOBAL + sim.desplazamiento, decl.nombre)
+                self._almacenar_en_global("R5", sim.desplazamiento, decl.nombre)
             else:
                 self._almacenar_en_bp("R5", sim.desplazamiento, decl.nombre)
             return
@@ -797,8 +796,8 @@ class GeneradorCodigoSPL(VisitanteAST):
     def visitar_ProgramaAST(self, nodo: ProgramaAST) -> None:
         self.emisor.comentario("Programa SPL compilado por GeneradorCodigoSPL (Enigma-64)")
         self.emisor.comentario(
-            f"Codigo usuario: 0x{DIRECCION_BASE_CODIGO:08X} | "
-            f"Datos globales: 0x{BASE_DATOS_GLOBAL:08X} | Pila SP: 0x{DIRECCION_PILA_INICIAL:08X}"
+            f"Modulo reubicable: globales y cadenas en {SIMBOLO_DATOS} (.bss) | "
+            f"Pila SP: 0x{DIRECCION_PILA_INICIAL:08X}"
         )
         self.emisor.etiqueta("SPL_INICIO", "punto de entrada")
         self.cargar_constante(
@@ -819,12 +818,8 @@ class GeneradorCodigoSPL(VisitanteAST):
                 self.visitar_DefinicionFuncion(fn)
 
         self.emisor.etiqueta("SPL_INIT_CADENAS", "inicializacion de cadenas literales en .data")
-        for dir_cad, raw_bytes in self._cadenas_literales:
-            self.cargar_constante(
-                "R3",
-                dir_cad,
-                f"R3 = cadena @ 0x{dir_cad:08X} (base datos 0x{BASE_DATOS_GLOBAL:08X} + {dir_cad - BASE_DATOS_GLOBAL})",
-            )
+        for off_cad, raw_bytes in self._cadenas_literales:
+            self._cargar_direccion_datos("R3", off_cad, f"R3 = cadena @ {SIMBOLO_DATOS} + {off_cad}")
             for idx, b in enumerate(raw_bytes):
                 self.emisor.instr(f"ADDI R4, R0, {b}", f"byte '{chr(b) if 32 <= b < 127 else b}'")
                 if idx <= IMM16_MAX:
@@ -834,6 +829,21 @@ class GeneradorCodigoSPL(VisitanteAST):
                     self.emisor.instr("ADD R2, R3, R2", "dir byte")
                     self.emisor.instr("STB R4, [R2 + 0]", f"cadena[+{idx}]")
         self.emisor.instr("RET")
+        self.emitir_zona_datos()
+
+    @property
+    def tamano_datos(self) -> int:
+        """Bytes de la zona DATOS: globales del semántico seguidas de las cadenas literales."""
+        if self._offset_cadenas_actual is not None:
+            return self._offset_cadenas_actual
+        return self.tabla_semantica.tamano_datos_globales if self.tabla_semantica is not None else 0
+
+    def emitir_zona_datos(self) -> None:
+        """Declara la zona de globales y cadenas; el enlazador la ubica tras el código."""
+        self.emisor.instr(
+            f".bss {SIMBOLO_DATOS}, {self.tamano_datos}",
+            "globales y cadenas, en cero hasta que el programa las inicializa",
+        )
 
     def visitar_DefinicionTDA(self, nodo: DefinicionTDA) -> None:
         return None
@@ -1181,22 +1191,18 @@ class GeneradorCodigoSPL(VisitanteAST):
 
     def visitar_LiteralCadena(self, nodo: LiteralCadena) -> None:
         if nodo.valor in self._mapa_cadenas:
-            dir_cad = self._mapa_cadenas[nodo.valor]
+            off_cad = self._mapa_cadenas[nodo.valor]
         else:
             if self._offset_cadenas_actual is None:
                 base_off = self.tabla_semantica.tamano_datos_globales if self.tabla_semantica else 0
                 self._offset_cadenas_actual = (base_off + 7) & ~7
-            dir_cad = BASE_DATOS_GLOBAL + self._offset_cadenas_actual
+            off_cad = self._offset_cadenas_actual
             raw_bytes = nodo.valor.encode("utf-8") + b"\x00"
-            self._cadenas_literales.append((dir_cad, raw_bytes))
-            self._mapa_cadenas[nodo.valor] = dir_cad
+            self._cadenas_literales.append((off_cad, raw_bytes))
+            self._mapa_cadenas[nodo.valor] = off_cad
             self._offset_cadenas_actual += (len(raw_bytes) + 7) & ~7
 
-        self.cargar_constante(
-            "R5",
-            dir_cad,
-            f"R5 = dir cadena @ 0x{dir_cad:08X} (base de datos 0x{BASE_DATOS_GLOBAL:08X} + {dir_cad - BASE_DATOS_GLOBAL})",
-        )
+        self._cargar_direccion_datos("R5", off_cad, f"R5 = dir cadena @ {SIMBOLO_DATOS} + {off_cad}")
 
     def visitar_generico(self, nodo: NodoAST) -> None:
         raise GeneracionPendiente(f"generacion de '{type(nodo).__name__}' aun no implementada", nodo)
@@ -1320,15 +1326,8 @@ class GeneradorCodigoSPL(VisitanteAST):
                 nodo,
             )
         if sim.ubicacion == "global":
-            direccion = BASE_DATOS_GLOBAL + sim.desplazamiento
-            alta = (direccion + 0x8000) >> 16
-            baja = direccion - (alta << 16)
-            self.cargar_constante(reg_dir, alta << 16, f"{reg_dir} = 0x{alta << 16:08X} (base de direccion)")
-            signo = "+" if baja >= 0 else "-"
-            return (
-                f"[{reg_dir} {signo} {abs(baja)}]",
-                f"{nodo.nombre} @ 0x{direccion:08X} (base de datos 0x{BASE_DATOS_GLOBAL:08X} + {sim.desplazamiento})",
-            )
+            self._cargar_direccion_datos(reg_dir, sim.desplazamiento, f"{reg_dir} = dir de {nodo.nombre} (reubicable)")
+            return f"[{reg_dir} + 0]", f"{nodo.nombre} @ {SIMBOLO_DATOS} + {sim.desplazamiento}"
         if sim.ubicacion == "local":
             k = sim.desplazamiento
             signo = "-" if k < 0 else "+"
@@ -1679,6 +1678,7 @@ def generar_programa_expresion(
         e.instr(f"ENTER {tam_marco}", f"marco de {tam_marco} B: locales en [BP - k]")
     gen.generar_expresion(expr)
     e.instr("HLT", "resultado en R5 (RV)")
+    gen.emitir_zona_datos()
     asm = gen.codigo_asm()
     if gen.rutinas_fpu_usadas:
         from enigma64.fpu import CODIGO_FPU_ASM
@@ -1689,77 +1689,18 @@ def generar_programa_expresion(
     return asm
 
 
-def ensamblar_programa(asm: str, direccion_base: int = DIRECCION_BASE_CODIGO) -> bytes:
-    """
-    Ensambla el programa y verifica que el código no invada la sección de
-    datos globales (0x00201000), donde el analizador semántico ubica las globales.
-    """
-    binario = ensamblar(asm, direccion_base=direccion_base)
-    fin = direccion_base + len(binario)
-    if direccion_base < BASE_DATOS_GLOBAL < fin:
-        raise ErrorGeneracion(
-            f"el codigo ocupa 0x{direccion_base:08X}..0x{fin:08X} e invade la base de datos "
-            f"global 0x{BASE_DATOS_GLOBAL:08X}"
-        )
-    return binario
-
-
 @dataclass
 class ResultadoEnsambladoPrograma:
-    """Resultado del ensamblado completo de un programa SPL (usuario + opcional FPU)."""
+    """Programa SPL ensamblado como módulo reubicable y enlazado (usuario + FPU si la usa)."""
 
     asm_usuario: str
     asm_completo: str
-    binario_usuario: bytes
-    binario_fpu: bytes
+    binario_usuario: bytes          # .text enlazado: código de usuario y, a continuación, la FPU
     direccion_base: int
-    direccion_fpu: Optional[int]
-    fpu_separada: bool
+    direccion_datos: int            # dirección final del símbolo DATOS (globales y cadenas)
     mapa_pc: Dict[int, int]
     rutinas_fpu: Tuple[str, ...] = ()
-
-
-def _recolectar_etiquetas_asm(codigo_asm: str, direccion_base: int) -> Dict[str, int]:
-    """Calcula la dirección absoluta de cada etiqueta de un bloque ensamblador."""
-    simbolos: Dict[str, int] = {}
-    pc = direccion_base
-    for num_linea, linea_orig in enumerate(codigo_asm.splitlines(), 1):
-        linea = re.split(r"[#;]", linea_orig)[0].strip()
-        while ":" in linea:
-            etiqueta, linea = linea.split(":", 1)
-            etiqueta = etiqueta.strip()
-            if etiqueta:
-                simbolos[etiqueta] = pc
-            linea = linea.strip()
-        if not linea:
-            continue
-        mnemonico = linea.split(None, 1)[0].upper()
-        pc += _calcular_longitud(mnemonico, [], num_linea)
-    return simbolos
-
-
-def resolver_direcciones_fpu(
-    direccion_fpu: int = DIRECCION_BASE_FPU,
-) -> Tuple[bytes, Dict[str, int]]:
-    """Ensambla la biblioteca FPU oficial en `direccion_fpu` y devuelve (bytes, mapa_etiquetas)."""
-    from enigma64.fpu import CODIGO_FPU_ASM
-
-    binario_fpu = ensamblar(CODIGO_FPU_ASM, direccion_base=direccion_fpu)
-    etiquetas = _recolectar_etiquetas_asm(CODIGO_FPU_ASM, direccion_fpu)
-    return binario_fpu, etiquetas
-
-
-def _reemplazar_llamadas_fpu(asm_usuario: str, mapa_fpu: Dict[str, int]) -> str:
-    """Resuelve `CALL <RUTINA_FPU>` hacia direcciones absolutas manteniendo los comentarios."""
-    lineas_res: List[str] = []
-    for original in asm_usuario.splitlines():
-        m = re.match(r"^(\s*CALL\s+)([A-Za-z_][A-Za-z0-9_]*)(\s*(?:[;#].*)?)$", original)
-        if m and m.group(2) in mapa_fpu:
-            addr = mapa_fpu[m.group(2)]
-            lineas_res.append(f"{m.group(1)}0x{addr:08X}{m.group(3)}")
-        else:
-            lineas_res.append(original)
-    return "\n".join(lineas_res) + ("\n" if asm_usuario.endswith("\n") else "")
+    enlace: Optional[ResultadoEnlace] = None   # mapa, ESTAB, reubicaciones e imagen (BinarioEnigma)
 
 
 def generar_programa_completo(
@@ -1782,77 +1723,54 @@ def ensamblar_programa_completo(
     asm_usuario: str,
     rutinas_fpu_usadas: Sequence[str] = (),
     direccion_base: int = DIRECCION_BASE_CODIGO,
-    direccion_fpu: int = DIRECCION_BASE_FPU,
-    forzar_fpu_separada: bool = False,
 ) -> ResultadoEnsambladoPrograma:
     """
-    Ensambla un programa completo de SPL. Si usa rutinas FPU y la unión contigua
-    supera BASE_DATOS_GLOBAL (0x00201000), ubica automáticamente la biblioteca FPU
-    en `direccion_fpu` (0x00300000) y resuelve las llamadas CALL hacia esa base.
+    Ensamblador -> módulo reubicable -> enlazador -> imagen absoluta en `direccion_base`.
+
+    El programa es un módulo (su .text y la zona .bss DATOS). Si usa rutinas de
+    punto flotante, la FPU entra como segundo módulo y el enlazador resuelve sus
+    CALL. La imagen queda así: .text del programa, .text de la FPU y DATOS.
     """
     rutinas = tuple(sorted(set(rutinas_fpu_usadas)))
-    if not rutinas:
-        binario_usr = ensamblar_programa(asm_usuario, direccion_base=direccion_base)
-        return ResultadoEnsambladoPrograma(
-            asm_usuario=asm_usuario,
-            asm_completo=asm_usuario,
-            binario_usuario=binario_usr,
-            binario_fpu=b"",
-            direccion_base=direccion_base,
-            direccion_fpu=None,
-            fpu_separada=False,
-            mapa_pc=mapa_pc_a_linea(asm_usuario, direccion_base),
-            rutinas_fpu=(),
+    modulos = [ensamblar_modulo(asm_usuario, "programa")]
+    asm_completo = asm_usuario
+    if rutinas:
+        from enigma64.fpu import CODIGO_FPU_ASM, modulo_fpu
+
+        modulos.append(modulo_fpu())
+        asm_completo = (
+            f"{asm_usuario.rstrip()}\n\n"
+            f"; ===== Modulo FPU IEEE 754 (enigma64/fpu/), enlazado a continuacion - "
+            f"rutinas usadas: {', '.join(rutinas)} =====\n"
+            f"{CODIGO_FPU_ASM}"
         )
+    enlace = EnlazadorEnigma(modulos).enlazar(direccion_base)
 
-    from enigma64.fpu import CODIGO_FPU_ASM
-
-    usadas = ", ".join(rutinas)
-    asm_unido = (
-        f"{asm_usuario.rstrip()}\n\n"
-        f"; ===== Biblioteca FPU IEEE 754 (enigma64/fpu/) - rutinas usadas: {usadas} =====\n"
-        f"{CODIGO_FPU_ASM}"
-    )
-
-    if not forzar_fpu_separada:
-        binario_unido = ensamblar(asm_unido, direccion_base=direccion_base)
-        if not (direccion_base < BASE_DATOS_GLOBAL < direccion_base + len(binario_unido)):
-            return ResultadoEnsambladoPrograma(
-                asm_usuario=asm_usuario,
-                asm_completo=asm_unido,
-                binario_usuario=binario_unido,
-                binario_fpu=b"",
-                direccion_base=direccion_base,
-                direccion_fpu=None,
-                fpu_separada=False,
-                mapa_pc=mapa_pc_a_linea(asm_unido, direccion_base),
-                rutinas_fpu=rutinas,
-            )
-
-    # Ubicar la biblioteca FPU en direccion_fpu (0x00300000) para preservar 0x00201000
-    binario_fpu, etiquetas_fpu = resolver_direcciones_fpu(direccion_fpu)
-    if direccion_fpu + len(binario_fpu) > DIRECCION_PILA_INICIAL:
+    fin_imagen = direccion_base + enlace.tamano_total
+    if direccion_base < DIRECCION_PILA_INICIAL < fin_imagen:
         raise ErrorGeneracion(
-            f"la biblioteca FPU en 0x{direccion_fpu:08X} invade la pila en 0x{DIRECCION_PILA_INICIAL:08X}"
+            f"la imagen enlazada 0x{direccion_base:08X}..0x{fin_imagen:08X} invade la pila "
+            f"(SP inicial 0x{DIRECCION_PILA_INICIAL:08X})"
         )
-    asm_resuelto = _reemplazar_llamadas_fpu(asm_usuario, etiquetas_fpu)
-    binario_usr = ensamblar_programa(asm_resuelto, direccion_base=direccion_base)
-    asm_comp = (
-        f"{asm_usuario.rstrip()}\n\n"
-        f"; ===== Biblioteca FPU IEEE 754 residente en 0x{direccion_fpu:08X} "
-        f"({len(binario_fpu)} B) - rutinas usadas: {usadas} =====\n"
+    fin_codigo = max(
+        (u.direccion + u.tamano for u in enlace.mapa if u.seccion == ".text"), default=direccion_base
     )
+    imagen = enlace.binario.bytes_completos()
     return ResultadoEnsambladoPrograma(
-        asm_usuario=asm_resuelto,
-        asm_completo=asm_comp,
-        binario_usuario=binario_usr,
-        binario_fpu=binario_fpu,
+        asm_usuario=asm_usuario,
+        asm_completo=asm_completo,
+        binario_usuario=bytes(imagen[: fin_codigo - direccion_base]),
         direccion_base=direccion_base,
-        direccion_fpu=direccion_fpu,
-        fpu_separada=True,
-        mapa_pc=mapa_pc_a_linea(asm_resuelto, direccion_base),
+        direccion_datos=enlace.simbolos.get(SIMBOLO_DATOS, fin_codigo),
+        mapa_pc=mapa_pc_a_linea(asm_completo, direccion_base),
         rutinas_fpu=rutinas,
+        enlace=enlace,
     )
+
+
+def ensamblar_programa(asm: str, direccion_base: int = DIRECCION_BASE_CODIGO) -> bytes:
+    """Ensambla y enlaza un .asm autocontenido en `direccion_base`; devuelve su .text."""
+    return ensamblar_programa_completo(asm, (), direccion_base).binario_usuario
 
 
 # ---------------------------------------------------------------------------
@@ -1866,7 +1784,7 @@ _ENVOLTORIO = "spl_expresion_evaluada"
 
 @dataclass
 class VariableGlobal:
-    """Global escalar del programa con su dirección absoluta en la sección de datos."""
+    """Global escalar del programa; direccion = DATOS + desplazamiento, fijada al enlazar."""
 
     nombre: str
     tipo: str
@@ -1892,6 +1810,7 @@ class CompilacionExpresion:
     fin_usuario: int = DIRECCION_BASE_CODIGO             # primera dirección tras el HLT de usuario
     rutinas_fpu: Tuple[str, ...] = ()
     direccion_base: int = DIRECCION_BASE_CODIGO
+    direccion_datos: int = 0                             # dirección final de DATOS tras enlazar
 
     def __post_init__(self) -> None:
         self.errores = list(self.errores or [])
@@ -1929,8 +1848,14 @@ def mapa_pc_a_linea(asm: str, direccion_base: int = DIRECCION_BASE_CODIGO) -> Di
             linea = linea.split(":", 1)[1].strip()
         if not linea:
             continue
+        mnemonico = linea.split(None, 1)[0].upper()
+        if mnemonico.startswith("."):
+            continue  # directiva (.bss): no ocupa bytes en .text
         mapa[pc] = numero
-        pc += _calcular_longitud(linea.split(None, 1)[0].upper(), [], numero)
+        if mnemonico == "LA":
+            # Pseudoinstrucción: ADDI, SHL y ADDI de 4 bytes, las tres de esta línea
+            mapa[pc + 4] = mapa[pc + 8] = numero
+        pc += _calcular_longitud(mnemonico, [], numero)
     return mapa
 
 
@@ -2020,8 +1945,8 @@ def compilar_expresion_spl(
                 inicial = constante[0]
                 if sim.tipo.base == "float" and decl.inicializador.tipo_inferido != "float":
                     inicial = float_a_bits(float(a_con_signo_64(inicial)))
-        resultado.globales.append(VariableGlobal(
-            nombre=sim.nombre, tipo=str(sim.tipo), direccion=BASE_DATOS_GLOBAL + sim.desplazamiento,
+        resultado.globales.append(VariableGlobal(   # direccion final: se fija tras enlazar
+            nombre=sim.nombre, tipo=str(sim.tipo), direccion=0,
             desplazamiento=sim.desplazamiento, valor_inicial=inicial, es_const=sim.es_const,
         ))
 
@@ -2038,6 +1963,7 @@ def compilar_expresion_spl(
         e.instr("HLT", "resultado en R5 (RV)")
         for fn in funciones_aux:
             gen.visitar_DefinicionFuncion(fn)
+        gen.emitir_zona_datos()
         asm = gen.codigo_asm()
         if gen.rutinas_fpu_usadas:
             from enigma64.fpu import CODIGO_FPU_ASM
@@ -2045,7 +1971,7 @@ def compilar_expresion_spl(
             usadas = ", ".join(sorted(gen.rutinas_fpu_usadas))
             asm += f"\n; ===== Biblioteca FPU IEEE 754 (enigma64/fpu/) - rutinas usadas: {usadas} =====\n"
             asm += CODIGO_FPU_ASM
-        binario = ensamblar_programa(asm, direccion_base)
+        ens = ensamblar_programa_completo(asm, (), direccion_base)
     except ErrorGeneracion as exc:
         resultado.errores.append(("generador", exc.linea, exc.mensaje))
         return resultado
@@ -2054,8 +1980,11 @@ def compilar_expresion_spl(
         return resultado
 
     resultado.asm = asm
-    resultado.binario = binario
-    resultado.mapa_pc = mapa_pc_a_linea(asm, direccion_base)
+    resultado.binario = ens.binario_usuario
+    resultado.mapa_pc = ens.mapa_pc
+    resultado.direccion_datos = ens.direccion_datos
+    for g in resultado.globales:
+        g.direccion = ens.direccion_datos + g.desplazamiento
     lineas = asm.splitlines()
     hlt = next(pc for pc, n in sorted(resultado.mapa_pc.items())
                if lineas[n - 1].split(";", 1)[0].strip().upper() == "HLT")
@@ -2258,7 +2187,7 @@ def main(argv=None) -> int:
           f"0x{comp.direccion_base:08X}  |  rutinas FPU: {', '.join(comp.rutinas_fpu) or 'ninguna'}")
     for g in comp.globales:
         print(f";   global {g.tipo} {g.nombre} @ 0x{g.direccion:08X} "
-              f"(base 0x{BASE_DATOS_GLOBAL:08X} + {g.desplazamiento})")
+              f"({SIMBOLO_DATOS} 0x{comp.direccion_datos:08X} + {g.desplazamiento})")
     if args.binario:
         print(formatear_binario(comp, incluir_fpu=args.con_fpu))
 
@@ -2296,7 +2225,6 @@ __all__ = [
     "resumir_traza",
     "main",
     "DIRECCION_BASE_CODIGO",
-    "DIRECCION_BASE_FPU",
     "DIRECCION_PILA_INICIAL",
     "RUTINAS_FPU_ARITMETICAS",
     "RUTINA_FCMP",
@@ -2316,7 +2244,6 @@ __all__ = [
     "texto_expresion",
     "generar_programa_expresion",
     "generar_programa_completo",
-    "resolver_direcciones_fpu",
     "ensamblar_programa",
     "ensamblar_programa_completo",
 ]

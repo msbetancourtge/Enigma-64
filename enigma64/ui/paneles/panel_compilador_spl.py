@@ -6,7 +6,7 @@ grupo (lexer, parser LALR(1), analizador semantico y generador de codigo) la
 traduce a ensamblador comentado de Enigma-64. Desde aqui el programa:
 
   * se ve como .asm comentado o como volcado binario estricto de 0s y 1s;
-  * se envia al Cargador/RAM (codigo en 0x00200000, globales en 0x00201000);
+  * se envia al Cargador/RAM (codigo enlazado en 0x00200000, globales en DATOS, tras el codigo);
   * se ejecuta paso a paso: por instruccion, o por instruccion fuente
     (cada CALL a la FPU IEEE 754 se atraviesa en un solo paso), resaltando la
     instruccion actual y anotando R1..R5, SP, BP y ZNCV en la traza;
@@ -325,7 +325,7 @@ class PanelCompiladorSPL(PanelBase):
             self._texto_globales(),
         ]
         veredicto = self.servicio.verificar(self.clave, r["valor"])
-        self.publicar(Evento.IR_A_DIRECCION, direccion=0x00201000)
+        self.publicar(Evento.IR_A_DIRECCION, direccion=self.compilacion.direccion_datos)
         if veredicto is None:
             self._exito("EJECUCION TERMINADA", "\n".join(lineas))
         elif veredicto["ok"]:

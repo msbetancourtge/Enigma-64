@@ -11,7 +11,6 @@ from pathlib import Path
 
 from enigma64 import BinarioEnigma
 from spl.compilador import (
-    BASE_DATOS_GLOBAL,
     CompiladorSPL,
     ResultadoCompilacion,
     ResultadoEjecucion,
@@ -66,7 +65,8 @@ class TestFachadaCompiladorSPL:
         assert ruta_e64.is_file()
 
         bin_leido = BinarioEnigma.deserializar_e64(ruta_e64.read_bytes())
-        assert bin_leido.codigo == comp.binario_usuario
+        assert bin_leido.bytes_completos() == comp.binario_e64.bytes_completos()
+        assert bytes(bin_leido.codigo[: len(comp.binario_usuario)]) == comp.binario_usuario
 
         ej = compilador.ejecutar(comp, paso_a_paso=True)
         assert isinstance(ej, ResultadoEjecucion)
@@ -79,9 +79,9 @@ class TestFachadaCompiladorSPL:
         assert "[Dir 0x00200000 (.text+0x0000" in ej.volcado_binario_ram
         assert f"Base .text: 0x00200000 ({len(comp.binario_usuario)} B)" in ej.volcado_binario_ram
         assert "ENTER 24" in ej.volcado_binario_ram
-        assert ("resultado_global", "int", BASE_DATOS_GLOBAL, 21) in ej.globales_en_ram
+        assert ("resultado_global", "int", comp.direccion_datos, 21) in ej.globales_en_ram
 
-    def test_ejecucion_fpu_separada_y_traza_con_fpu(self):
+    def test_fpu_enlazada_como_segundo_modulo_y_traza_con_fpu(self):
         fuente = """
         float main() {
             float x = 3.5;
@@ -89,10 +89,13 @@ class TestFachadaCompiladorSPL:
         }
         """
         compilador = CompiladorSPL()
-        comp = compilador.compilar(fuente, forzar_fpu_separada=True, incluir_fpu_en_binario=True)
+        comp = compilador.compilar(fuente, incluir_fpu_en_binario=True)
         assert comp.ok, comp.errores
-        assert comp.fpu_separada
-        assert "Modulo FPU IEEE 754 residente" in comp.volcado_binario
+        # El enlazador ubica .text del programa, .text de la FPU y DATOS, en ese orden
+        mapa = [(u.modulo, u.seccion) for u in comp.enlace.mapa]
+        assert mapa == [("programa", ".text"), ("fpu", ".text"), ("programa", ".bss")]
+        assert comp.enlace.simbolos["FMUL"] > comp.direccion_base
+        assert comp.direccion_datos >= comp.direccion_base + len(comp.binario_usuario)
 
         ej = compilador.ejecutar(comp, paso_a_paso=True, incluir_fpu=True)
         assert ej.valor_retorno == 8.0

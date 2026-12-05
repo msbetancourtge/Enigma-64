@@ -29,7 +29,6 @@ from spl import (
 )
 from spl.__main__ import main as cli_spl
 from spl.compilador.generador import a_con_signo_64, bits_a_float
-from spl.compilador.semantico import BASE_DATOS_GLOBAL
 
 
 def _buscar_global(resultado: ResultadoCompilacionPipeline, nombre: str):
@@ -93,8 +92,8 @@ class TestProgramasTaller02E2E:
         # Verificación en RAM de ambas globales
         g1 = _buscar_global(res, "resultado_mcd")
         g2 = _buscar_global(res, "resultado_mcd2")
-        assert _leer_int64_ram(res, BASE_DATOS_GLOBAL + g1.desplazamiento) == 21
-        assert _leer_int64_ram(res, BASE_DATOS_GLOBAL + g2.desplazamiento) == 6
+        assert _leer_int64_ram(res, res.compilacion.direccion_datos + g1.desplazamiento) == 21
+        assert _leer_int64_ram(res, res.compilacion.direccion_datos + g2.desplazamiento) == 6
 
     def test_prog2_newton_raphson_ieee754_y_fpu(self) -> None:
         res = self.orquestador.ejecutar_programa_taller02(2, paso_a_paso=True)
@@ -114,8 +113,8 @@ class TestProgramasTaller02E2E:
         # Verificar ambas raíces en RAM global contra el oráculo IEEE 754
         g25 = _buscar_global(res, "raiz_25")
         g2 = _buscar_global(res, "raiz_2")
-        bits_25 = _leer_bits64_ram(res, BASE_DATOS_GLOBAL + g25.desplazamiento)
-        bits_2 = _leer_bits64_ram(res, BASE_DATOS_GLOBAL + g2.desplazamiento)
+        bits_25 = _leer_bits64_ram(res, res.compilacion.direccion_datos + g25.desplazamiento)
+        bits_2 = _leer_bits64_ram(res, res.compilacion.direccion_datos + g2.desplazamiento)
         assert bits_25 == 0x4014000000000000
         assert bits_a_float(bits_2) == pytest.approx(math.sqrt(2.0), rel=1e-12)
 
@@ -135,12 +134,12 @@ class TestProgramasTaller02E2E:
 
         # Verificar el arreglo 1D ordenado en RAM contigua (8 celdas de 8 bytes)
         g_datos = _buscar_global(res, "datos")
-        base_datos = BASE_DATOS_GLOBAL + g_datos.desplazamiento
+        base_datos = res.compilacion.direccion_datos + g_datos.desplazamiento
         arreglo_ram = [_leer_int64_ram(res, base_datos + 8 * i) for i in range(8)]
         assert arreglo_ram == [4, 8, 15, 16, 23, 42, 50, 99]
 
         g_idx = _buscar_global(res, "indice_encontrado")
-        assert _leer_int64_ram(res, BASE_DATOS_GLOBAL + g_idx.desplazamiento) == 4
+        assert _leer_int64_ram(res, res.compilacion.direccion_datos + g_idx.desplazamiento) == 4
 
     def test_prog4_matrices_2d_row_major_y_traza(self) -> None:
         res = self.orquestador.ejecutar_programa_taller02(4, paso_a_paso=True)
@@ -154,14 +153,14 @@ class TestProgramasTaller02E2E:
 
         # Verificar cabecera [Base-16]=F=2, [Base-8]=C=2 y celdas Row-Major de C[2][2]
         g_c = _buscar_global(res, "C")
-        base_c = BASE_DATOS_GLOBAL + g_c.desplazamiento
+        base_c = res.compilacion.direccion_datos + g_c.desplazamiento
         assert _leer_int64_ram(res, base_c - 16) == 2
         assert _leer_int64_ram(res, base_c - 8) == 2
         celdas_c = [_leer_int64_ram(res, base_c + 8 * k) for k in range(4)]
         assert celdas_c == [16, 20, 13, 25]
 
         g_traza = _buscar_global(res, "traza_c")
-        assert _leer_int64_ram(res, BASE_DATOS_GLOBAL + g_traza.desplazamiento) == 41
+        assert _leer_int64_ram(res, res.compilacion.direccion_datos + g_traza.desplazamiento) == 41
 
     def test_prog5_tda_registros_switch_y_punto_flotante(self) -> None:
         res = self.orquestador.ejecutar_programa_taller02(5, paso_a_paso=True)
@@ -176,7 +175,7 @@ class TestProgramasTaller02E2E:
 
         # Verificar campos alineados a 8 bytes de s1 y s2 en RAM
         g_s1 = _buscar_global(res, "s1")
-        base_s1 = BASE_DATOS_GLOBAL + g_s1.desplazamiento
+        base_s1 = res.compilacion.direccion_datos + g_s1.desplazamiento
         assert _leer_int64_ram(res, base_s1 + 0) == 1
         assert _leer_int64_ram(res, base_s1 + 8) == 1
         assert bits_a_float(_leer_bits64_ram(res, base_s1 + 16)) == pytest.approx(12.5)
@@ -184,7 +183,7 @@ class TestProgramasTaller02E2E:
         assert bits_a_float(_leer_bits64_ram(res, base_s1 + 32)) == pytest.approx(25.0)
 
         g_s2 = _buscar_global(res, "s2")
-        base_s2 = BASE_DATOS_GLOBAL + g_s2.desplazamiento
+        base_s2 = res.compilacion.direccion_datos + g_s2.desplazamiento
         assert _leer_int64_ram(res, base_s2 + 0) == 2
         assert _leer_int64_ram(res, base_s2 + 8) == 2
         assert bits_a_float(_leer_bits64_ram(res, base_s2 + 16)) == pytest.approx(10.0)

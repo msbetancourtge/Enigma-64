@@ -4,7 +4,8 @@ Etapa 5 y 7/8 del pipeline SPL (Taller 02 - Integrante 6).
 
 Orquesta de principio a fin las fases del compilador:
   programa.spl -> Preprocesador (.pre) -> CompiladorLexer -> CompiladorParser (AST)
-  -> AnalizadorSemantico -> GeneradorCodigoSPL (.asm) -> Ensamblador (.e64)
+  -> AnalizadorSemantico -> GeneradorCodigoSPL (.asm) -> Ensamblador (modulo reubicable)
+  -> Enlazador (imagen absoluta en la direccion de carga, con la FPU como segundo modulo)
   -> CargadorEnigma (volcado binario 0s/1s) -> CPU Enigma-64 (ejecucion paso a paso).
 """
 
@@ -25,8 +26,6 @@ from enigma64.cargador import _formatear_imagen_binaria_bits
 from spl.compilador.ast_nodos import ProgramaAST
 from spl.compilador.generador import (
     DIRECCION_BASE_CODIGO,
-    DIRECCION_BASE_FPU,
-    DIRECCION_PILA_INICIAL,
     ErrorGeneracion,
     REGISTROS_TRAZA,
     ResultadoEnsambladoPrograma,
@@ -34,16 +33,16 @@ from spl.compilador.generador import (
     ensamblar_programa_completo,
     generar_programa_completo,
     interpretar_valor,
-    mapa_pc_a_linea,
 )
 from spl.compilador.parser import CompiladorParser
 from spl.compilador.semantico import (
-    BASE_DATOS_GLOBAL,
     AnalizadorSemantico,
     ResultadoSemantico,
     SimboloVariable,
 )
 from spl.compilador.tablas import GestorTablasSimbolos
+from spl.enlazador.enlace import ResultadoEnlace
+from spl.enlazador.objeto import ErrorEnlazador
 from spl.preprocesador.motor import (
     PreprocesadorError,
     ResultadoPreprocesamiento,
@@ -130,20 +129,18 @@ class ResultadoCompilacion:
         return self.ensamblado.binario_usuario if self.ensamblado is not None else b""
 
     @property
-    def binario_fpu(self) -> bytes:
-        return self.ensamblado.binario_fpu if self.ensamblado is not None else b""
-
-    @property
     def direccion_base(self) -> int:
         return self.ensamblado.direccion_base if self.ensamblado is not None else DIRECCION_BASE_CODIGO
 
     @property
-    def direccion_fpu(self) -> Optional[int]:
-        return self.ensamblado.direccion_fpu if self.ensamblado is not None else None
+    def direccion_datos(self) -> int:
+        """Dirección final del símbolo DATOS (globales y cadenas), fijada por el enlazador."""
+        return self.ensamblado.direccion_datos if self.ensamblado is not None else 0
 
     @property
-    def fpu_separada(self) -> bool:
-        return self.ensamblado.fpu_separada if self.ensamblado is not None else False
+    def enlace(self) -> Optional[ResultadoEnlace]:
+        """Mapa de enlace, ESTAB y reubicaciones aplicadas."""
+        return self.ensamblado.enlace if self.ensamblado is not None else None
 
     @property
     def mapa_pc(self) -> Dict[int, int]:
@@ -167,21 +164,6 @@ class ResultadoCompilacion:
             lineas = self.ensamblado.asm_completo.splitlines()
             if 1 <= linea <= len(lineas):
                 return lineas[linea - 1].split(";", 1)[0].strip()
-        if self.fpu_separada and self.direccion_fpu is not None:
-            fin_fpu = self.direccion_fpu + len(self.binario_fpu)
-            if self.direccion_fpu <= direccion < fin_fpu:
-                from enigma64.fpu import CODIGO_FPU_ASM
-
-                mapa_fpu = getattr(self, "_mapa_pc_fpu", None)
-                if mapa_fpu is None:
-                    mapa_fpu = mapa_pc_a_linea(CODIGO_FPU_ASM, self.direccion_fpu)
-                    self._mapa_pc_fpu = mapa_fpu
-                linea_fpu = mapa_fpu.get(direccion)
-                if linea_fpu is not None:
-                    lineas_fpu = CODIGO_FPU_ASM.splitlines()
-                    if 1 <= linea_fpu <= len(lineas_fpu):
-                        return lineas_fpu[linea_fpu - 1].split(";", 1)[0].strip()
-                return "[FPU IEEE 754]"
         return "?"
 
 
@@ -217,7 +199,7 @@ class CompiladorSPL:
       3. Analizador Sintáctico LALR(1) (CompiladorParser -> ProgramaAST)
       4. Analizador Semántico (AnalizadorSemantico -> AST anotado + TablaSimbolosSemantica)
       5. Generador de Código (GeneradorCodigoSPL -> .asm con bases relativas)
-      6. Ensamblador e Imagen Ejecutable (.e64 / BinarioEnigma)
+      6. Ensamblador (modulo reubicable) y Enlazador (imagen absoluta / BinarioEnigma)
       7. Cargador y CPU Enigma-64 (volcado binario 0/1 y traza paso a paso)
     """
 
@@ -226,7 +208,6 @@ class CompiladorSPL:
         dirs_inclusion: Optional[Sequence[str]] = None,
         definiciones: Optional[Dict[str, Any]] = None,
         direccion_base: int = DIRECCION_BASE_CODIGO,
-        direccion_fpu: int = DIRECCION_BASE_FPU,
         plegar_constantes: bool = True,
         exigir_main: bool = True,
         usar_cabeceras_pre: bool = True,
@@ -234,7 +215,6 @@ class CompiladorSPL:
         self.dirs_inclusion = list(dirs_inclusion) if dirs_inclusion is not None else None
         self.definiciones = dict(definiciones) if definiciones is not None else None
         self.direccion_base = direccion_base
-        self.direccion_fpu = direccion_fpu
         self.plegar_constantes = plegar_constantes
         self.exigir_main = exigir_main
         self.usar_cabeceras_pre = usar_cabeceras_pre
@@ -248,7 +228,6 @@ class CompiladorSPL:
         ruta_salida_asm: Optional[Union[str, Path]] = None,
         ruta_salida_e64: Optional[Union[str, Path]] = None,
         incluir_fpu_en_binario: bool = False,
-        forzar_fpu_separada: bool = False,
     ) -> ResultadoCompilacion:
         """Compila un texto SPL (o archivo si `ruta_origen` existe en disco) hasta .e64."""
         ruta_str = str(ruta_origen) if ruta_origen is not None else None
@@ -352,8 +331,6 @@ class CompiladorSPL:
                 asm_usuario,
                 rutinas_fpu,
                 direccion_base=self.direccion_base,
-                direccion_fpu=self.direccion_fpu,
-                forzar_fpu_separada=forzar_fpu_separada,
             )
         except ErrorGeneracion as exc:
             res.errores.append(
@@ -365,10 +342,10 @@ class CompiladorSPL:
                 )
             )
             return res
-        except Exception as exc:
+        except Exception as exc:  # ErrorEnsamblador, ErrorEnlazador u otro
             res.errores.append(
                 ErrorCompilacion(
-                    etapa="ensamblador",
+                    etapa="enlazador" if isinstance(exc, ErrorEnlazador) else "ensamblador",
                     linea=0,
                     columna=0,
                     mensaje=f"{type(exc).__name__}: {exc}",
@@ -379,12 +356,7 @@ class CompiladorSPL:
         res.asm_usuario = ens.asm_usuario
         res.asm_completo = ens.asm_completo
         res.ensamblado = ens
-        res.binario_e64 = BinarioEnigma(
-            codigo=ens.binario_usuario,
-            datos=b"",
-            direccion_base=ens.direccion_base,
-            entry_point=ens.direccion_base,
-        )
+        res.binario_e64 = ens.enlace.binario  # imagen absoluta: .text (programa + FPU) y DATOS en cero
         res.bytes_e64 = res.binario_e64.serializar_e64()
         res.volcado_binario = self._formatear_volcado_compilacion(
             ens, res.binario_e64, incluir_fpu=incluir_fpu_en_binario
@@ -411,7 +383,6 @@ class CompiladorSPL:
         ruta_salida_asm: Optional[Union[str, Path]] = None,
         ruta_salida_e64: Optional[Union[str, Path]] = None,
         incluir_fpu_en_binario: bool = False,
-        forzar_fpu_separada: bool = False,
     ) -> ResultadoCompilacion:
         """Lee un archivo .spl en disco y ejecuta todo el pipeline de compilación."""
         p = Path(ruta_archivo)
@@ -438,7 +409,6 @@ class CompiladorSPL:
             ruta_salida_asm=ruta_salida_asm,
             ruta_salida_e64=ruta_salida_e64,
             incluir_fpu_en_binario=incluir_fpu_en_binario,
-            forzar_fpu_separada=forzar_fpu_separada,
         )
 
     def compilar(
@@ -455,8 +425,8 @@ class CompiladorSPL:
 
     @staticmethod
     def _fin_codigo_usuario_en_ensamblado(ens: ResultadoEnsambladoPrograma) -> int:
-        """Primera dirección posterior al código de usuario (donde empieza la FPU contigua si aplica)."""
-        if ens.fpu_separada or not ens.rutinas_fpu:
+        """Primera dirección posterior al código de usuario (donde empieza la FPU enlazada si aplica)."""
+        if not ens.rutinas_fpu:
             return ens.direccion_base + len(ens.binario_usuario)
         num_lineas_usr = len(ens.asm_usuario.splitlines())
         for pc, num_linea in sorted(ens.mapa_pc.items()):
@@ -466,7 +436,7 @@ class CompiladorSPL:
 
     @staticmethod
     def _limite_codigo_usuario(comp: ResultadoCompilacion) -> int:
-        """Primera dirección que ya pertenece a la FPU contigua (o fin de código usuario)."""
+        """Primera dirección que ya pertenece a la FPU enlazada (o fin de código usuario)."""
         if comp.ensamblado is None:
             return comp.direccion_base
         return CompiladorSPL._fin_codigo_usuario_en_ensamblado(comp.ensamblado)
@@ -477,7 +447,7 @@ class CompiladorSPL:
         binario_e64: BinarioEnigma,
         incluir_fpu: bool = False,
     ) -> str:
-        if not ens.fpu_separada and ens.rutinas_fpu and not incluir_fpu:
+        if ens.rutinas_fpu and not incluir_fpu:
             # Mostrar el tramo de usuario sin inundar con los 3 KB de la FPU salvo que se pida
             fin_usr = CompiladorSPL._fin_codigo_usuario_en_ensamblado(ens)
             tam_usr = fin_usr - ens.direccion_base
@@ -497,23 +467,7 @@ class CompiladorSPL:
                 )
             return texto
 
-        texto = binario_e64.formatear_binario_bits()
-        if ens.fpu_separada and ens.binario_fpu and ens.direccion_fpu is not None:
-            if incluir_fpu:
-                texto += "\n\n" + _formatear_imagen_binaria_bits(
-                    codigo=ens.binario_fpu,
-                    datos=b"",
-                    base_codigo=ens.direccion_fpu,
-                    base_datos=ens.direccion_fpu + len(ens.binario_fpu),
-                    entry_point=ens.direccion_fpu,
-                    origen="Modulo FPU IEEE 754 residente",
-                )
-            else:
-                texto += (
-                    f"\n; ... biblioteca FPU IEEE 754 residente en 0x{ens.direccion_fpu:08X} "
-                    f"({len(ens.binario_fpu)} B, use --con-fpu para incluirla)"
-                )
-        return texto
+        return binario_e64.formatear_binario_bits()
 
     def ejecutar(
         self,
@@ -550,7 +504,7 @@ class CompiladorSPL:
         # Generar el volcado binario en 0s y 1s directamente desde la RAM cargada
         fin_usuario = self._limite_codigo_usuario(comp)
         tam_usuario_vis = max(0, fin_usuario - comp.direccion_base)
-        if comp.fpu_separada or incluir_fpu:
+        if incluir_fpu:
             volcado_ram = cargador_hw.formatear_binario_bits(
                 tamano_codigo=len(comp.binario_usuario),
                 tamano_datos=0,
@@ -568,28 +522,6 @@ class CompiladorSPL:
                     f"\n; ... biblioteca FPU IEEE 754 en RAM desde 0x{fin_usuario:08X} "
                     f"({tam_fpu} B, use --con-fpu para incluirla)"
                 )
-
-        if comp.fpu_separada and comp.binario_fpu and comp.direccion_fpu is not None:
-            cargador_hw.cargar_bytes(
-                comp.binario_fpu,
-                direccion_destino=comp.direccion_fpu,
-                configurar_cpu=False,
-            )
-            if incluir_fpu:
-                volcado_ram += "\n\n" + cargador_hw.formatear_binario_bits(
-                    direccion_base=comp.direccion_fpu,
-                    tamano_codigo=len(comp.binario_fpu),
-                    tamano_datos=0,
-                    leer_desde_ram=True,
-                )
-            else:
-                volcado_ram += (
-                    f"\n; ... biblioteca FPU IEEE 754 en RAM en 0x{comp.direccion_fpu:08X} "
-                    f"({len(comp.binario_fpu)} B, use --con-fpu para incluirla)"
-                )
-            # Restaurar PC/R5 hacia el punto de entrada del programa usuario
-            banco_hw.pc = comp.direccion_base
-            banco_hw.escribir_nombre("R5", comp.direccion_base)
 
         traza: List[PasoEjecucionCPU] = []
         n = 0
@@ -609,11 +541,7 @@ class CompiladorSPL:
                     r: int(regs_snap.get(nombres_map.get(r, r), {}).get("valor", 0))
                     for r in REGISTROS_TRAZA
                 }
-                en_fpu = (
-                    (comp.direccion_fpu is not None and pc_actual >= comp.direccion_fpu)
-                    if comp.fpu_separada
-                    else pc_actual >= fin_usuario
-                )
+                en_fpu = pc_actual >= fin_usuario
                 traza.append(
                     PasoEjecucionCPU(
                         numero=n,
@@ -645,7 +573,7 @@ class CompiladorSPL:
         globales_ram: List[Tuple[str, str, int, Any]] = []
         for g in comp.globales:
             if g.tipo.es_escalar and not g.tipo.es_tda:
-                dir_abs = BASE_DATOS_GLOBAL + g.desplazamiento
+                dir_abs = comp.direccion_datos + g.desplazamiento
                 dato, _ = ram_hw.mem_read(dir_abs, 8)
                 val_interp = None if dato is None else interpretar_valor(str(g.tipo), dato)
                 globales_ram.append((g.nombre, str(g.tipo), dir_abs, val_interp))

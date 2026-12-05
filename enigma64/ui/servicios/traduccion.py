@@ -222,7 +222,7 @@ class AdaptadorTraduccion(ServicioBase):
 #
 #   * compilar   declaraciones + expresion SPL -> .asm comentado + binario 0/1;
 #   * cargar     el binario por CargadorEnigma en 0x00200000 y sembrar las
-#                globales en la base de datos 0x00201000;
+#                globales en DATOS (la direccion que fijo el enlazador);
 #   * avanzar    instruccion por instruccion (traza de R1..R5, SP, BP y ZNCV),
 #                con la opcion de atravesar cada CALL de la FPU en un solo paso;
 #   * ejecutar   hasta HLT y leer R5 (RV) interpretado segun el tipo SPL.
