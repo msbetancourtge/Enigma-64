@@ -1,0 +1,58 @@
+/* ============================================================================
+ * Programa 5: Tipos de Datos Abstractos (tda), Switch-Case y Punto Flotante
+ * Taller # 02 — Compilador SPL para Enigma-64 (Literal f - Integrante 7)
+ * Constructos: tda RegistroSensor, acceso a campos '.', switch-case, float IEEE 754
+ * ============================================================================ */
+
+tda RegistroSensor {
+    int id;
+    int modo;
+    float lectura;
+    float escala;
+    float resultado;
+};
+
+tda RegistroSensor s1;
+tda RegistroSensor s2;
+float suma_resultados = 0.0;
+
+function float main() {
+    s1.id = 1;
+    s1.modo = 1;
+    s1.lectura = 12.5;
+    s1.escala = 2.0;
+    s1.resultado = 0.0;
+
+    s2.id = 2;
+    s2.modo = 2;
+    s2.lectura = 10.0;
+    s2.escala = 5.5;
+    s2.resultado = 0.0;
+
+    switch (s1.modo) {
+        case 1:
+            s1.resultado = s1.lectura * s1.escala;
+            break;
+        case 2:
+            s1.resultado = s1.lectura + s1.escala;
+            break;
+        default:
+            s1.resultado = s1.lectura;
+            break;
+    }
+
+    switch (s2.modo) {
+        case 1:
+            s2.resultado = s2.lectura * s2.escala;
+            break;
+        case 2:
+            s2.resultado = s2.lectura + s2.escala;
+            break;
+        default:
+            s2.resultado = s2.lectura;
+            break;
+    }
+
+    suma_resultados = s1.resultado + s2.resultado;
+    return suma_resultados;
+}

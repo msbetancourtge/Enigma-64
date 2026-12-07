@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Tuple
 from ..core.bus import Evento
 from ..core.formato import hex32, hex64
 from ..core.tema import MARGEN, PALETA, mono, sans
+from ..core.widgets import envolver_al_ancho
 from ..core.visores import COLOR_CAMBIADA, COLOR_ESCRITA, COLOR_LEIDA, visor_para
 from .base import PanelBase
 
@@ -115,7 +116,8 @@ class PanelEstructuras(PanelBase):
 
         self.descripcion = tk.Label(self.cuerpo, text="", bg=PALETA["elevado"],
                                     fg=PALETA["texto_tenue"], font=sans(9), anchor="w",
-                                    justify="left", wraplength=1100)
+                                    justify="left")
+        envolver_al_ancho(self.descripcion)
         self.descripcion.pack(fill="x", pady=(4, 0))
 
     # -- cuerpo: entrada a la izquierda, estructuras a la derecha ------------
@@ -310,7 +312,8 @@ class PanelEstructuras(PanelBase):
                                                                 pady=(6, 0))
         self.pantalla = tk.Label(caja, text="(el programa aun no ha escrito nada)",
                                  bg=PALETA["abismo"], fg=PALETA["texto_tenue"],
-                                 font=mono(10), anchor="w", justify="left", wraplength=1100)
+                                 font=mono(10), anchor="w", justify="left")
+        envolver_al_ancho(self.pantalla)
         self.pantalla.pack(fill="x", padx=10, pady=(2, 8))
 
         if not self.servicio.puede_ejecutar:
@@ -445,7 +448,7 @@ class PanelEstructuras(PanelBase):
         self.programa = programa
         self.descripcion.configure(text=programa["descripcion"])
         self.servicio.observar_programa(programa)
-        self.estado_programa.configure(text=programa["ruta"], fg=PALETA["texto_debil"])
+        self.estado_programa.configure(text=pathlib.Path(programa["ruta"]).name, fg=PALETA["texto_debil"])
         self._refrescar_entradas()
         esperadas = programa.get("entradas", [])
         if esperadas:
@@ -467,7 +470,7 @@ class PanelEstructuras(PanelBase):
                                         "ejecutarlo para ver sus descriptores."}
         self.selector.set("")
         self.descripcion.configure(text=self.programa["descripcion"])
-        self.estado_programa.configure(text=ruta, fg=PALETA["texto_debil"])
+        self.estado_programa.configure(text=pathlib.Path(ruta).name, fg=PALETA["texto_debil"])
 
     def compilar_y_cargar(self) -> bool:
         """Preprocesa, ensambla, empaqueta el .e64 y lo deja listo en RAM."""
@@ -656,7 +659,8 @@ class PanelEstructuras(PanelBase):
                            al_pulsar=lambda i, j, n=nombre: self.seleccionar_celda(n, i, j))
         visor.pack(fill="x" if foto["tipo"] == "vector" else "none", anchor="w", pady=(2, 0))
         comparacion = tk.Label(marco, bg=PALETA["elevado"], fg=PALETA["texto_debil"],
-                               font=mono(8), anchor="w", justify="left", wraplength=820)
+                               font=mono(8), anchor="w", justify="left")
+        envolver_al_ancho(comparacion)
         comparacion.pack(fill="x")
         return {"tipo": foto["tipo"], "marco": marco, "titulo": titulo, "visor": visor,
                 "comparacion": comparacion}

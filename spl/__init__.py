@@ -9,17 +9,23 @@ Integra los 4 subsistemas del Taller #01:
 """
 
 from spl.pipeline import (
+    DIR_PROGRAMAS_TALLER02,
+    PROGRAMAS_TALLER02,
     EtapaCompiladorResult,
     EtapaEnlazadorCargadorResult,
     EtapaEnsambladorResult,
     EtapaPreprocesadorResult,
     OrquestadorSPL,
+    ResultadoCompilacionPipeline,
     ResultadoPipelineSPL,
     verificar_modulo_c_tablas,
 )
 
 __all__ = [
+    "DIR_PROGRAMAS_TALLER02",
+    "PROGRAMAS_TALLER02",
     "OrquestadorSPL",
+    "ResultadoCompilacionPipeline",
     "ResultadoPipelineSPL",
     "EtapaPreprocesadorResult",
     "EtapaCompiladorResult",

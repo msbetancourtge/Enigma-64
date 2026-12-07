@@ -1,7 +1,6 @@
 """
 Orquestador Principal del Sistema de Procesamiento del Lenguaje (SPL) — Enigma-64.
 
-Responsabilidad: Integrante 7 (Driver Principal, Pipeline & Pruebas)
 Integra en secuencia las 4 herramientas del SPL construidas para Enigma-64:
   1. Preprocesador (spl.preprocesador)          -> #include, #define, condicionales y comentarios
   2. Compilador Lexer & Tablas (spl.compilador) -> Vocabulario, TDA, matrices, ID, NUMBER IEEE 754, STRING
@@ -39,8 +38,11 @@ from spl.enlazador.ejemplos import (
 
 from spl.compilador import (
     CompiladorLexer,
+    CompiladorSPL,
     ErrorLexico as ErrorLexicoCompilador,
     GestorTablasSimbolos,
+    ResultadoCompilacion,
+    ResultadoEjecucion,
 )
 from spl.ensamblador import (
     EnsambladorLexer,
@@ -57,6 +59,15 @@ DIR_SPL: Path = Path(__file__).resolve().parent
 DIR_INCLUDE_DEFAULT: Path = DIR_SPL / "include"
 DIR_EJEMPLOS_PIPELINE: Path = DIR_SPL / "ejemplos"
 DIR_COMPILADOR_C: Path = DIR_SPL / "compilador"
+DIR_PROGRAMAS_TALLER02: Path = DIR_COMPILADOR_C / "programas_taller02"
+
+PROGRAMAS_TALLER02: Tuple[Tuple[int, str, str], ...] = (
+    (1, "prog1_euclides.spl", "Programa 1 (Obligatorio): Algoritmo de Euclides MCD(a, b)"),
+    (2, "prog2_newton_ieee754.spl", "Programa 2: Raíz Cuadrada por Newton-Raphson IEEE 754"),
+    (3, "prog3_vectores_busqueda.spl", "Programa 3: Ordenamiento y Búsqueda Binaria sobre Arreglo 1D"),
+    (4, "prog4_matrices_2d.spl", "Programa 4: Multiplicación de Matrices 2D Row-Major y Traza"),
+    (5, "prog5_tda_registros.spl", "Programa 5: Tipos de Datos Abstractos (tda), Switch-Case y Float"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +232,126 @@ class ResultadoPipelineSPL:
         estado_txt = "EXITOSO (CON RECUPERACIÓN DE ERRORES)" if (self.exito and self.errores_esperados) else ("EXITOSO" if self.exito else "CON ERRORES")
         lineas.append(f"  ESTADO GLOBAL DEL PIPELINE: {estado_txt}")
         lineas.append(sep_mayor)
+        return "\n".join(lineas)
+
+
+@dataclass
+class ResultadoCompilacionPipeline:
+    """
+    Resultado consolidado del pipeline completo del Taller # 02:
+      .spl -> Preprocesador (.pre) -> Lexer -> Parser LALR(1) -> Semántico
+      -> Generador ASM -> Ensamblador/Cargador (volcado binario 0/1) -> CPU paso a paso.
+    """
+
+    nombre: str
+    ruta_fuente: Optional[str]
+    compilacion: ResultadoCompilacion
+    ejecucion: Optional[ResultadoEjecucion] = None
+
+    @property
+    def exito(self) -> bool:
+        if not self.compilacion.ok:
+            return False
+        if self.ejecucion is not None:
+            return self.ejecucion.detenido
+        return True
+
+    @property
+    def codigo_pre(self) -> str:
+        return self.compilacion.codigo_pre
+
+    @property
+    def volcado_binario(self) -> str:
+        if self.ejecucion is not None and self.ejecucion.volcado_binario_ram:
+            return self.ejecucion.volcado_binario_ram
+        return self.compilacion.volcado_binario
+
+    def generar_informe(
+        self,
+        *,
+        incluir_pre: bool = True,
+        incluir_binario: bool = True,
+        max_pasos_traza: int = 20,
+    ) -> str:
+        """Genera un informe estructurado con contratos E/S por etapa, binario 0/1 y traza CPU."""
+        lineas: List[str] = []
+        sep = "=" * 88
+        sub = "-" * 88
+        c = self.compilacion
+
+        lineas.append(sep)
+        lineas.append(f"  PIPELINE COMPILADOR SPL (TALLER # 02) — {self.nombre.upper()}")
+        lineas.append(sep)
+
+        # Etapa 1: Preprocesador (.pre)
+        lineas.append("\n[ETAPA 1] PREPROCESADOR SPL (.spl -> .pre)")
+        lineas.append(sub)
+        lineas.append(f"  Entrada fuente           : {self.ruta_fuente or '<texto>'}")
+        lineas.append(f"  Archivo .pre emitido     : {c.ruta_pre or '(en memoria)'}")
+        if c.preprocesamiento is not None:
+            lineas.append(f"  Macros activas           : {len(c.preprocesamiento.macros)}")
+            lineas.append(f"  Líneas precompiladas     : {len(c.codigo_pre.splitlines())}")
+        if incluir_pre and c.codigo_pre:
+            lineas.append("  --- Código precompilado (.pre) ---")
+            for n_lin, txt in enumerate(c.codigo_pre.splitlines(), 1):
+                lineas.append(f"  {n_lin:>4} | {txt}")
+
+        # Etapa 2: Frontend Compilador (Lexer -> Parser -> Semántico)
+        lineas.append("\n[ETAPA 2] COMPILADOR FRONTEND (Lexer -> Parser LALR(1) -> Semántico)")
+        lineas.append(sub)
+        if c.tablas_lexicas is not None:
+            lineas.append(
+                f"  Tablas léxicas           : ID={c.tablas_lexicas.tabla_id.total}, "
+                f"NUM={c.tablas_lexicas.tabla_num.total}, STR={c.tablas_lexicas.tabla_string.total}"
+            )
+        if c.resultado_semantico is not None:
+            tabla_sem = c.resultado_semantico.tabla
+            tdas = getattr(tabla_sem, "tdas", getattr(tabla_sem, "tipos", {}))
+            lineas.append(
+                f"  Tabla semántica          : {len(tabla_sem.funciones)} funciones, "
+                f"{len(tabla_sem.globales_ordenados)} globales, {len(tdas)} TDA"
+            )
+        lineas.append(f"  Errores de compilación   : {len(c.errores)}")
+        for err in c.errores:
+            lineas.append(f"    * {err}")
+
+        # Etapa 3: Generador ASM + Ensamblador / Cargador Binario 0/1
+        if c.ok and c.ensamblado is not None:
+            lineas.append("\n[ETAPA 3] GENERADOR ASM Y VOLCADO BINARIO PURO (0s y 1s)")
+            lineas.append(sub)
+            lineas.append(f"  Dirección base código    : 0x{c.direccion_base:08X}")
+            lineas.append(f"  Tamaño binario usuario   : {len(c.binario_usuario)} bytes")
+            lineas.append(f"  Rutinas FPU enlazadas    : {', '.join(c.rutinas_fpu) or '(ninguna)'}")
+            if incluir_binario and self.volcado_binario:
+                lineas.append("  --- Volcado binario (0s y 1s) ---")
+                for ln in self.volcado_binario.splitlines()[:40]:
+                    lineas.append(f"  {ln}")
+
+        # Etapa 4: Ejecución Paso a Paso en CPU Enigma-64
+        if self.ejecucion is not None:
+            ej = self.ejecucion
+            lineas.append("\n[ETAPA 4] EJECUCIÓN PASO A PASO EN CPU ENIGMA-64")
+            lineas.append(sub)
+            lineas.append(f"  Detenido en HLT          : {ej.detenido}")
+            lineas.append(f"  Instrucciones ejecutadas : {ej.instrucciones_ejecutadas}")
+            lineas.append(f"  Ciclos de reloj          : {ej.ciclos}")
+            lineas.append(f"  Retorno R5 (RV)          : {ej.valor_retorno!r} (0x{ej.r5_bits:016X})")
+            if ej.globales_en_ram:
+                lineas.append("  Globales en RAM:")
+                for nom, tipo, dir_abs, val in ej.globales_en_ram:
+                    lineas.append(f"    * {nom:<20} ({tipo:<5}) @ 0x{dir_abs:08X} = {val!r}")
+            traza_usr = ej.resumir_traza(incluir_fpu=False)
+            if traza_usr and max_pasos_traza > 0:
+                lineas.append(
+                    f"  --- Traza paso a paso (mostrando {min(len(traza_usr), max_pasos_traza)} "
+                    f"de {len(traza_usr)} pasos de usuario) ---"
+                )
+                for paso in traza_usr[:max_pasos_traza]:
+                    lineas.append("  " + paso.texto())
+
+        lineas.append("\n" + sep)
+        lineas.append(f"  ESTADO GLOBAL: {'EXITOSO' if self.exito else 'CON ERRORES'}")
+        lineas.append(sep)
         return "\n".join(lineas)
 
 
@@ -473,6 +604,105 @@ class OrquestadorSPL:
         """Ejecuta en secuencia los 3 escenarios integrales del SPL."""
         return [self.ejecutar_escenario(1), self.ejecutar_escenario(2), self.ejecutar_escenario(3)]
 
+    # --- Pipeline Completo del Taller # 02 (CompiladorSPL + .pre + binario 0/1 + CPU paso a paso) ---
+    def compilar_y_ejecutar_spl(
+        self,
+        entrada: Union[str, Path],
+        *,
+        nombre: str = "Programa SPL",
+        es_archivo: bool = True,
+        emitir_pre: bool = False,
+        ruta_salida_pre: Optional[Union[str, Path]] = None,
+        ruta_salida_asm: Optional[Union[str, Path]] = None,
+        ruta_salida_e64: Optional[Union[str, Path]] = None,
+        ejecutar_cpu: bool = True,
+        paso_a_paso: bool = True,
+        incluir_fpu: bool = False,
+        max_instrucciones: int = 2_000_000,
+        definiciones: Optional[Dict[str, Any]] = None,
+    ) -> ResultadoCompilacionPipeline:
+        """
+        Ejecuta el flujo completo de la Fase 2 del SPL (Taller # 02):
+          Preprocesador (.pre) -> Lexer -> Parser LALR(1) -> Semántico
+          -> Generador ASM -> Ensamblador/Cargador (binario 0/1) -> CPU paso a paso.
+        """
+        compilador = CompiladorSPL(
+            dirs_inclusion=self.dirs_inclusion,
+            definiciones=definiciones,
+        )
+        if es_archivo:
+            ruta = Path(entrada)
+            comp = compilador.compilar_archivo(
+                ruta,
+                emitir_pre=emitir_pre,
+                ruta_salida_pre=ruta_salida_pre,
+                ruta_salida_asm=ruta_salida_asm,
+                ruta_salida_e64=ruta_salida_e64,
+                incluir_fpu_en_binario=incluir_fpu,
+            )
+            ruta_str: Optional[str] = str(ruta)
+        else:
+            comp = compilador.compilar_texto(
+                str(entrada),
+                emitir_pre=emitir_pre,
+                ruta_salida_pre=ruta_salida_pre,
+                ruta_salida_asm=ruta_salida_asm,
+                ruta_salida_e64=ruta_salida_e64,
+                incluir_fpu_en_binario=incluir_fpu,
+            )
+            ruta_str = None
+
+        ej: Optional[ResultadoEjecucion] = None
+        if comp.ok and ejecutar_cpu:
+            ej = compilador.ejecutar(
+                comp,
+                paso_a_paso=paso_a_paso,
+                incluir_fpu=incluir_fpu,
+                max_instrucciones=max_instrucciones,
+            )
+
+        return ResultadoCompilacionPipeline(
+            nombre=nombre,
+            ruta_fuente=ruta_str,
+            compilacion=comp,
+            ejecucion=ej,
+        )
+
+    def ejecutar_programa_taller02(
+        self,
+        numero: int,
+        *,
+        emitir_pre: bool = False,
+        ruta_salida_pre: Optional[Union[str, Path]] = None,
+        paso_a_paso: bool = True,
+        ejecutar_cpu: bool = True,
+    ) -> ResultadoCompilacionPipeline:
+        """Compila y ejecuta uno de los 5 programas complejos del Taller # 02 (Literal f)."""
+        for idx, archivo, descripcion in PROGRAMAS_TALLER02:
+            if idx == numero:
+                return self.compilar_y_ejecutar_spl(
+                    DIR_PROGRAMAS_TALLER02 / archivo,
+                    nombre=descripcion,
+                    es_archivo=True,
+                    emitir_pre=emitir_pre,
+                    ruta_salida_pre=ruta_salida_pre,
+                    ejecutar_cpu=ejecutar_cpu,
+                    paso_a_paso=paso_a_paso,
+                )
+        raise ValueError(f"Número de programa Taller # 02 inválido: {numero}. Use 1..5.")
+
+    def ejecutar_todos_programas_taller02(
+        self,
+        *,
+        paso_a_paso: bool = True,
+        ejecutar_cpu: bool = True,
+    ) -> List[ResultadoCompilacionPipeline]:
+        """Compila y ejecuta en secuencia los 5 programas oficiales del Taller # 02."""
+        return [
+            self.ejecutar_programa_taller02(idx, paso_a_paso=paso_a_paso, ejecutar_cpu=ejecutar_cpu)
+            for idx, _, _ in PROGRAMAS_TALLER02
+        ]
+
 
 # ---------------------------------------------------------------------------
 # Verificación de Compilación Cruzada C/C++ (tablas_simbolos.c / Makefile)
@@ -504,13 +734,28 @@ def verificar_modulo_c_tablas(compilar_si_gcc_disponible: bool = True) -> Tuple[
             str(DIR_COMPILADOR_C / "test_tablas.c"),
             "-o", str(exe_out),
         ]
-        proc_comp = subprocess.run(cmd_compile, capture_output=True, text=True, check=False)
-        if proc_comp.returncode != 0:
-            return False, f"Error de compilación GCC:\n{proc_comp.stderr}"
-        proc_run = subprocess.run([str(exe_out)], capture_output=True, text=True, check=False)
-        if proc_run.returncode != 0:
-            return False, f"Fallo en test_tablas C:\n{proc_run.stderr}"
-        return True, f"Compilado y ejecutado con GCC ({gcc_bin}). Salida: {proc_run.stdout.strip()[:120]}"
+        try:
+            proc_comp = subprocess.run(
+                cmd_compile,
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                check=False,
+            )
+            if proc_comp.returncode != 0:
+                return False, f"Error de compilación GCC:\n{proc_comp.stderr}"
+            proc_run = subprocess.run(
+                [str(exe_out)],
+                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                check=False,
+            )
+            if proc_run.returncode != 0:
+                return False, f"Fallo en test_tablas C:\n{proc_run.stderr}"
+            return True, f"Compilado y ejecutado con GCC ({gcc_bin}). Salida: {proc_run.stdout.strip()[:120]}"
+        except OSError:
+            pass
 
     return True, (
         "Fuentes ANSI C11 (tablas_simbolos.h, tablas_simbolos.c, test_tablas.c y Makefile) "

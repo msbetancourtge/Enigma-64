@@ -26,7 +26,7 @@ from typing import Optional
 from ..core.bus import Evento
 from ..core.formato import hex32
 from ..core.tema import MARGEN, PALETA, mono, sans
-from ..core.widgets import TextoMono
+from ..core.widgets import TextoMono, envolver_al_ancho
 from .base import PanelBase
 
 
@@ -148,7 +148,8 @@ class PanelTraduccion(PanelBase):
         self.detalle_resultado = tk.Label(
             self.caja, text="Elige un programa de CacaoCore y pulsa Traducir.",
             bg=PALETA["abismo"], fg=PALETA["texto_tenue"], font=mono(9),
-            anchor="w", justify="left", wraplength=1000)
+            anchor="w", justify="left")
+        envolver_al_ancho(self.detalle_resultado)
         self.detalle_resultado.pack(fill="x", padx=12, pady=(0, 10))
 
     # -- fuente -------------------------------------------------------------
@@ -173,7 +174,10 @@ class PanelTraduccion(PanelBase):
             self._fallo(f"NO SE PUDO LEER · {type(exc).__name__}", str(exc))
             return
         self.clave = pathlib.Path(ruta).stem
-        self.origen.configure(text=ruta)
+        # Solo el nombre: la ruta completa puede medir mas que la ventana y
+        # empujaria fuera de la vista el resto de la fila.
+        self.ruta_origen = ruta
+        self.origen.configure(text=pathlib.Path(ruta).name)
         self.cacao.fijar(fuente)
         self.traducir()
 

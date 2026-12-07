@@ -407,5 +407,67 @@ class TestSubrutinaFirmware(unittest.TestCase):
             emular_subrutina_cargador(self.ram, self.banco)
 
 
+class TestVolcadoBinarioBits(unittest.TestCase):
+    """Pruebas del volcado binario estricto en 0s y 1s (Mejoras #2 y #3 - Integrante 6)."""
+
+    def setUp(self) -> None:
+        self.ram = RAMMemory()
+        self.banco = BancoRegistros()
+        self.cargador = CargadorEnigma(ram=self.ram, banco=self.banco)
+
+    def test_ejemplo_addi_formato_campos_y_bits(self) -> None:
+        from enigma64.ensamblador import ensamblar
+
+        codigo = ensamblar("ADDI R5, R0, 42\nHLT\n", direccion_base=0x00200000)
+        datos = struct.pack(">Q", 21)
+        binario = BinarioEnigma(codigo=codigo, datos=datos, direccion_base=0x00200000)
+        self.cargador.cargar_binario(binario)
+
+        volcado = self.cargador.formatear_binario_bits()
+        self.assertIn("00010100 01010000 00000000 00101010", volcado)
+        self.assertIn("ADDI R5, R0, 42", volcado)
+        self.assertIn("Opcode:00010100 | Rd:0101 Rs1:0000 | Imm16:0000000000101010", volcado)
+        self.assertIn("rel. a 0x00200000", volcado)
+        self.assertIn("00000000 00000000 00000000 00000000 00000000 00000000 00000000 00010101", volcado)
+        self.assertIn("palabra 0x0000000000000015 = 21", volcado)
+
+    def test_todos_los_formatos_y_rel16(self) -> None:
+        from enigma64.ensamblador import ensamblar
+
+        asm = "\n".join([
+            "ENTER 16",
+            "PUSH R1",
+            "CMP R1, R2",
+            "JZ salto",
+            "LOAD R5, [BP - 8]",
+            "salto:",
+            "CALL 0x00200040",
+            "LEAVE",
+            "RET",
+        ])
+        codigo = ensamblar(asm, direccion_base=0x00200000)
+        binario = BinarioEnigma(codigo=codigo, direccion_base=0x00200000)
+        self.cargador.cargar_binario(binario)
+
+        volcado_cargador = self.cargador.formatear_binario_bits()
+        volcado_binario = binario.formatear_binario_bits()
+
+        for salida in (volcado_cargador, volcado_binario):
+            self.assertIn("ENTER 16", salida)
+            self.assertIn("PUSH R1", salida)
+            self.assertIn("CMP R1, R2", salida)
+            self.assertIn("JZ +4", salida)
+            self.assertIn("relativo al PC de la instruccion siguiente: P + 3", salida)
+            self.assertIn("LOAD R5, [R7 - 8]", salida)
+            self.assertIn("Off16:", salida)
+            self.assertIn("Addr32:", salida)
+            self.assertIn("LEAVE", salida)
+            self.assertIn("RET", salida)
+
+    def test_sin_imagen_cargada_lanza_error(self) -> None:
+        with self.assertRaises(ErrorCargador):
+            self.cargador.formatear_binario_bits()
+
+
 if __name__ == "__main__":
     unittest.main()

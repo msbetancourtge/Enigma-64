@@ -37,6 +37,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Ejecuta el escenario de prueba integral indicado (1, 2, 3 o todos).",
     )
     parser.add_argument(
+        "--taller02",
+        choices=["1", "2", "3", "4", "5", "todos"],
+        default=None,
+        help="Compila y ejecuta paso a paso los 5 programas complejos del Taller # 02 (1..5 o todos).",
+    )
+    parser.add_argument(
+        "--emitir-pre",
+        action="store_true",
+        help="Emite el archivo precompilado .pre al ejecutar --taller02.",
+    )
+    parser.add_argument(
         "--spl",
         dest="ruta_spl",
         help="Ruta a un archivo fuente de alto nivel (.spl) para preprocesar y tokenizar.",
@@ -105,6 +116,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.write(f"[VERIFICACIÓN C/MAKEFILE] {msg_c}\n")
         if not ok_c:
             return 1
+
+    if args.taller02:
+        if args.taller02 == "todos":
+            resultados_t2 = orquestador.ejecutar_todos_programas_taller02(paso_a_paso=True)
+        else:
+            resultados_t2 = [
+                orquestador.ejecutar_programa_taller02(
+                    int(args.taller02), emitir_pre=args.emitir_pre, paso_a_paso=True
+                )
+            ]
+        for idx, res_t2 in enumerate(resultados_t2):
+            if idx > 0:
+                sys.stdout.write("\n\n")
+            sys.stdout.write(res_t2.generar_informe() + "\n")
+        return 0 if all(r.exito for r in resultados_t2) else 1
 
     # Si el usuario especificó archivos puntuales (--spl, --asm, --obj)
     if args.ruta_spl or args.ruta_asm or args.rutas_obj:

@@ -11,10 +11,10 @@ from .puertos import (
     ServicioNoDisponible,
 )
 from .estructuras import AdaptadorEstructuras
-from .traduccion import AdaptadorTraduccion
+from .traduccion import AdaptadorCompiladorSPL, AdaptadorTraduccion
 
 __all__ = [
-    "AdaptadorALU", "AdaptadorCPU", "AdaptadorCargador", "AdaptadorEstructuras",
+    "AdaptadorALU", "AdaptadorCompiladorSPL", "AdaptadorCPU", "AdaptadorCargador", "AdaptadorEstructuras",
     "AdaptadorFPU", "AdaptadorMemoria", "AdaptadorMMIO", "AdaptadorRegistros", "AdaptadorTraduccion",
     "Maquina", "construir_maquina",
     "FASES_FSM", "MICRO_REGISTROS",

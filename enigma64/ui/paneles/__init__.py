@@ -14,6 +14,7 @@ arrancar por separado:
     python -m enigma64.ui.paneles.panel_mmio
     python -m enigma64.ui.paneles.panel_algoritmos
     python -m enigma64.ui.paneles.panel_traduccion
+    python -m enigma64.ui.paneles.panel_compilador_spl
     python -m enigma64.ui.paneles.panel_estructuras
     python -m enigma64.ui.paneles.panel_mapa
     python -m enigma64.ui.paneles.panel_consola
@@ -23,6 +24,7 @@ from .base import PanelBase
 from .panel_algoritmos import PanelAlgoritmos
 from .panel_alu import PanelALU
 from .panel_cargador import PanelCargador
+from .panel_compilador_spl import PanelCompiladorSPL
 from .panel_consola import PanelConsola
 from .panel_cpu import PanelCPU
 from .panel_estructuras import PanelEstructuras
@@ -35,9 +37,9 @@ from .panel_traduccion import PanelTraduccion
 
 #: Todos los paneles, en el orden en que se presentan en la documentacion.
 PANELES = (PanelMemoria, PanelRegistros, PanelALU, PanelFPU, PanelCargador,
-           PanelCPU, PanelMMIO, PanelAlgoritmos, PanelTraduccion, PanelEstructuras, PanelMapa,
+           PanelCPU, PanelMMIO, PanelAlgoritmos, PanelTraduccion, PanelCompiladorSPL, PanelEstructuras, PanelMapa,
            PanelConsola)
 
-__all__ = ["PanelBase", "PanelALU", "PanelAlgoritmos", "PanelCargador",
+__all__ = ["PanelBase", "PanelALU", "PanelAlgoritmos", "PanelCargador", "PanelCompiladorSPL",
            "PanelConsola", "PanelCPU", "PanelEstructuras", "PanelFPU", "PanelMapa", "PanelMemoria", "PanelMMIO",
            "PanelRegistros", "PanelTraduccion", "PANELES"]

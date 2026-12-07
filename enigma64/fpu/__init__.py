@@ -85,6 +85,20 @@ def compilar_fpu(direccion_base: int = 0x00200000) -> bytes:
     return ensamblar(CODIGO_FPU_ASM, direccion_base=direccion_base)
 
 
+#: Rutinas que la FPU exporta al enlazador (el resto de sus etiquetas son locales).
+RUTINAS_FPU_EXPORTADAS: Tuple[str, ...] = (
+    "FADD", "FSUB", "FMUL", "FDIV", "FCMP",
+    "FPU_INT_TO_FLOAT", "FPU_FLOAT_TO_INT", "FSQRT", "FBRUN",
+)
+
+
+def modulo_fpu():
+    """La FPU como módulo objeto reubicable: el enlazador la ubica tras el programa."""
+    from ..ensamblador import ensamblar_modulo
+
+    return ensamblar_modulo(CODIGO_FPU_ASM, "fpu", exportar=RUTINAS_FPU_EXPORTADAS, entrada=None)
+
+
 BYTES_FPU_MODULO: bytes = compilar_fpu(0x00200000)
 
 
