@@ -1,0 +1,26 @@
+// SPL v3 - cada línea marcada debe producir un error semántico.
+
+struct Nodo { int dato; ref Nodo sig; };
+
+void f() {
+    int x = null;              // null solo va a referencias
+    ref Nodo p = new Nodo;
+    struct Nodo s;
+    ref int r = new Nodo;      // ref struct Nodo no es ref int
+    p.dato = 1;                // p es referencia: usar ->
+    s->dato = 2;               // s es un valor: usar .
+    delete x;                  // delete exige ref T
+    delete null;               // delete sobre null
+    bool c = p == r;           // referencias de distinto tipo
+
+    if (x > 0) {
+        void g() { }           // anidada fuera del bloque principal
+    }
+    void h() { }
+    void h() { }               // hermana duplicada
+    int proto(int k);          // prototipo anidado sin definición
+}
+
+void otra() {
+    h();                       // h es hija de f: no es visible aquí
+}

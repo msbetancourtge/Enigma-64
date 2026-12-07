@@ -21,12 +21,37 @@ Contrato de entrada y salida (Matriz de Modularidad, etapa 4):
     5. Coerción automática int -> float IEEE 754 binary64 mediante inserción explícita
        de nodos CoercionTipo('int', 'float', expr) en el AST (rechazo de float -> int).
 - Salida: ResultadoSemantico(ast anotado, TablaSimbolosSemantica, List[ErrorSemantico]).
+
+Extensión SPL v3 / Enigma-64 RTE (Proyecto Final, Integrante 2):
+    6. Profundidad léxica de anidamiento: global = 0, función de primer nivel = 1,
+       hija = 2, nieta = 3... Se guarda en FirmaFuncion.profundidad y en
+       SimboloVariable.profundidad (globales = 0; locales y parámetros = la
+       profundidad de la función que los declara).
+    7. Procedimientos anidados: las funciones hijas se registran antes de recorrer
+       el cuerpo del padre (se pueden llamar antes de su definición), quedan
+       visibles solo dentro de él y se enlazan en FirmaFuncion.padre / .hijas.
+       Su nombre calificado ('sort.quicksort') las distingue en
+       TablaSimbolosSemantica.funciones_anidadas.
+    8. Anotaciones para el generador (atributos agregados a los nodos del AST):
+       - Identificador.delta_nivel = prof_uso - prof_def: 0 para una variable
+         local; > 0 para una variable de una función contenedora (cuántos enlaces
+         de acceso seguir). Las globales siempre llevan 0: se direccionan por DATOS.
+       - LlamadaFuncion.delta_nivel = prof_llamador - prof_llamada.
+       - LlamadaFuncion.saltos_enlace = delta_nivel + 1: enlaces de acceso que el
+         llamador sigue para obtener el enlace de la llamada (Aho, Fig. 7.11):
+         0 = la llamada es hija directa (caso 1), 1 = misma profundidad, se copia
+         el enlace del llamador (caso 2), > 1 = se sube por la cadena (caso 3).
+       - LlamadaFuncion.profundidad_llamador = profundidad de la función que llama.
+    9. Referencias al montículo: 'ref T' (8 B, compatible con 'null'), 'new T'
+       (tipo 'ref T'; nodo.simbolo = tamaño en bytes de T, como en sizeof),
+       'delete p' (exige 'ref T'), 'gc()' y la distinción entre 'p->campo' (exige
+       una referencia a TDA) y 's.campo' (exige un valor TDA).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from spl.compilador.ast_nodos import (
     CATEGORIA_ALIAS,
@@ -47,6 +72,8 @@ from spl.compilador.ast_nodos import (
     DefinicionTDA,
     DefinicionTypedef,
     EspecificadorTipo,
+    ExprNew,
+    ExprNull,
     Expresion,
     ExpresionBinaria,
     ExpresionUnaria,
@@ -64,15 +91,19 @@ from spl.compilador.ast_nodos import (
     ProgramaAST,
     SentenciaBreak,
     SentenciaContinue,
+    SentenciaDelete,
     SentenciaDoWhile,
     SentenciaExpresion,
     SentenciaFor,
+    SentenciaGC,
     SentenciaIf,
     SentenciaReturn,
     SentenciaSwitch,
     SentenciaVacia,
     SentenciaWhile,
     Sizeof,
+    TipoDeclaracion,
+    TipoRef,
     VisitanteAST,
 )
 from spl.compilador.tablas import GestorTablasSimbolos
@@ -84,6 +115,16 @@ from spl.compilador.tablas import GestorTablasSimbolos
 SIMBOLO_DATOS: str = "DATOS"  # inicio de la zona de globales (.bss), lo ubica el enlazador
 TAMANO_PALABRA: int = 8
 TAMANO_CABECERA_MATRIZ: int = 16  # [Base - 16] = F, [Base - 8] = C
+
+# Profundidad léxica (SPL v3): global = 0, funciones de primer nivel = 1, hijas = 2...
+PROFUNDIDAD_GLOBAL: int = 0
+PROFUNDIDAD_PRIMER_NIVEL: int = 1
+
+# Desplazamiento respecto a R7/BP del 5.º argumento (los siguientes, +8 cada uno).
+# El contrato 2 del proyecto RTE lo lleva a [BP + 24] cuando el generador apile el
+# enlace de acceso en [BP + 16] (Integrante 3); hasta entonces se conserva [BP + 16]
+# para no romper el código que genera hoy el compilador.
+DESPLAZAMIENTO_ARGS_PILA: int = 16
 
 TIPOS_ENTEROS = frozenset({"int", "char", "bool"})
 TIPOS_NUMERICOS = frozenset({"int", "float", "char", "bool"})
@@ -135,25 +176,48 @@ class TipoResuelto:
     """
     Representación canónica de un tipo ya resuelto (sin alias typedef pendientes).
 
-    :ivar base: 'int', 'float', 'bool', 'char', 'void', 'string', o el nombre del TDA.
+    :ivar base: 'int', 'float', 'bool', 'char', 'void', 'string', el nombre del TDA,
+                'ref' (referencia al montículo) o 'null' (tipo del literal null).
     :ivar dimensiones: tupla de dimensiones (vacía = escalar, 1 elem = vector 1D,
                        2 elems = matriz 2D; None indica dimensión abierta en parámetros).
     :ivar es_const: True si el símbolo o tipo tiene calificador const.
     :ivar clase_tda: 'struct' o 'tda' si base es un TDA; None para primitivos/string.
+    :ivar referido: tipo apuntado cuando base == 'ref' ('ref Nodo' -> struct Nodo).
     """
 
     base: str
     dimensiones: Tuple[Optional[int], ...] = ()
     es_const: bool = False
     clase_tda: Optional[str] = None
+    referido: Optional["TipoResuelto"] = None
 
     @property
     def es_tda(self) -> bool:
         return self.clase_tda is not None
 
     @property
+    def es_ref(self) -> bool:
+        """True para 'ref T' (escalar o elemento de un arreglo de referencias)."""
+        return self.base == "ref" and self.referido is not None
+
+    @property
+    def es_ref_a_tda(self) -> bool:
+        """True si es una referencia escalar a una instancia de TDA (admite '->')."""
+        return (
+            self.es_ref
+            and self.es_escalar
+            and self.referido is not None
+            and self.referido.es_tda
+            and self.referido.es_escalar
+        )
+
+    @property
+    def es_null(self) -> bool:
+        return self.base == "null" and self.referido is None
+
+    @property
     def es_primitivo(self) -> bool:
-        return not self.es_tda and self.base != "string"
+        return not self.es_tda and self.base not in ("string", "ref", "null")
 
     @property
     def es_escalar(self) -> bool:
@@ -190,20 +254,14 @@ class TipoResuelto:
     def sin_const(self) -> "TipoResuelto":
         if not self.es_const:
             return self
-        return TipoResuelto(
-            base=self.base,
-            dimensiones=self.dimensiones,
-            es_const=False,
-            clase_tda=self.clase_tda,
-        )
+        return replace(self, es_const=False)
 
     def con_const(self, es_const: bool = True) -> "TipoResuelto":
-        return TipoResuelto(
-            base=self.base,
-            dimensiones=self.dimensiones,
-            es_const=es_const,
-            clase_tda=self.clase_tda,
-        )
+        return replace(self, es_const=es_const)
+
+    def con_dimensiones(self, dimensiones: Tuple[Optional[int], ...]) -> "TipoResuelto":
+        """Mismo tipo (incluido el referido de una 'ref') con otras dimensiones."""
+        return replace(self, dimensiones=tuple(dimensiones))
 
     def tamano_elemento(self, tipos_tda: Dict[str, "DescriptorTipoTDA"]) -> int:
         if self.es_tda:
@@ -233,9 +291,14 @@ class TipoResuelto:
         return TAMANO_CABECERA_MATRIZ + (filas * cols * tam_elem)
 
     def mismo_tipo(self, otro: "TipoResuelto", ignorar_const: bool = True) -> bool:
-        """Compara igualdad estructural (struct X y tda X son sinónimos)."""
+        """Compara igualdad estructural (struct X y tda X son sinónimos; 'ref' compara el referido)."""
         if not ignorar_const and self.es_const != otro.es_const:
             return False
+        if (self.referido is None) != (otro.referido is None):
+            return False
+        if self.referido is not None and otro.referido is not None:
+            if not self.referido.mismo_tipo(otro.referido, ignorar_const=True):
+                return False
         return (
             self.base == otro.base
             and self.es_tda == otro.es_tda
@@ -243,7 +306,12 @@ class TipoResuelto:
         )
 
     def __str__(self) -> str:
-        nombre_base = f"{self.clase_tda} {self.base}" if self.es_tda else self.base
+        if self.es_ref:
+            nombre_base = f"ref {self.referido}"
+        elif self.es_tda:
+            nombre_base = f"{self.clase_tda} {self.base}"
+        else:
+            nombre_base = self.base
         dims = "".join(f"[{'' if d is None else d}]" for d in self.dimensiones)
         return f"{nombre_base}{dims}"
 
@@ -254,7 +322,13 @@ TIPO_BOOL = TipoResuelto("bool")
 TIPO_CHAR = TipoResuelto("char")
 TIPO_VOID = TipoResuelto("void")
 TIPO_STRING = TipoResuelto("string")
+TIPO_NULL = TipoResuelto("null")
 TIPO_ERROR = TipoResuelto("<error>")
+
+
+def tipo_ref(referido: TipoResuelto, es_const: bool = False) -> TipoResuelto:
+    """Construye el tipo 'ref T' (8 B en Enigma-64) que apunta a 'referido'."""
+    return TipoResuelto(base="ref", es_const=es_const, referido=referido)
 
 
 @dataclass
@@ -320,6 +394,14 @@ class SimboloVariable:
     valor_constante: Optional[Any] = None
     linea: int = 0
     columna: int = 0
+    # SPL v3 (RTE): profundidad léxica del ámbito que define el símbolo
+    # (0 = global, 1 = función de primer nivel, 2 = hija, ...) y nombre
+    # calificado de la función dueña (None para globales).
+    profundidad: int = PROFUNDIDAD_GLOBAL
+    funcion: Optional[str] = None
+    # True si alguna función anidada lo usa (delta_nivel > 0): el generador no
+    # debe dejarlo solo en R1..R4, porque la hija lo leerá por el enlace de acceso.
+    accedido_desde_anidada: bool = False
 
     def referencia_relativa(self) -> str:
         if self.ubicacion == "global":
@@ -346,10 +428,31 @@ class FirmaFuncion:
     simbolos_locales: List[SimboloVariable] = field(default_factory=list)
     linea: int = 0
     columna: int = 0
+    # --- SPL v3 (RTE): funciones anidadas -----------------------------------
+    # profundidad léxica: 1 = primer nivel (hija del programa), 2 = hija de una
+    # función de primer nivel, etc. Las intrínsecas también quedan en 1.
+    profundidad: int = PROFUNDIDAD_PRIMER_NIVEL
+    # Ruta léxica única, p. ej. 'sort.quicksort.partition'.
+    nombre_calificado: str = ""
+    padre: Optional["FirmaFuncion"] = field(default=None, repr=False, compare=False)
+    hijas: List["FirmaFuncion"] = field(default_factory=list, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not self.nombre_calificado:
+            self.nombre_calificado = self.nombre
 
     @property
     def aridad(self) -> int:
         return len(self.parametros)
+
+    @property
+    def es_anidada(self) -> bool:
+        return self.padre is not None
+
+    @property
+    def etiqueta(self) -> str:
+        """Nombre apto para etiqueta ensamblador ('sort.quicksort' -> 'sort__quicksort')."""
+        return self.nombre_calificado.replace(".", "__")
 
 
 class TablaAmbitos:
@@ -397,6 +500,30 @@ class TablaSimbolosSemantica:
     ambitos: TablaAmbitos = field(default_factory=TablaAmbitos)
     globales_ordenados: List[SimboloVariable] = field(default_factory=list)
     tamano_datos_globales: int = 0
+    # SPL v3 (RTE): funciones anidadas indexadas por nombre calificado
+    # ('sort.quicksort'). 'funciones' sigue conteniendo solo las de primer nivel
+    # y las intrínsecas, para no alterar a los consumidores existentes.
+    funciones_anidadas: Dict[str, FirmaFuncion] = field(default_factory=dict)
+
+    def buscar_funcion(self, nombre_calificado: str) -> Optional[FirmaFuncion]:
+        """Busca una función por nombre calificado (primer nivel o anidada)."""
+        if nombre_calificado in self.funciones:
+            return self.funciones[nombre_calificado]
+        return self.funciones_anidadas.get(nombre_calificado)
+
+    def todas_las_funciones(self) -> List[FirmaFuncion]:
+        """Funciones de usuario en preorden léxico (padre antes que sus hijas)."""
+        resultado: List[FirmaFuncion] = []
+
+        def recorrer(fn: FirmaFuncion) -> None:
+            resultado.append(fn)
+            for hija in fn.hijas:
+                recorrer(hija)
+
+        for fn in self.funciones.values():
+            if not fn.es_intrinseca:
+                recorrer(fn)
+        return resultado
 
     def generar_informe(self) -> str:
         """Genera un volcado legible de TDAs, globales y funciones con offsets relativos."""
@@ -445,8 +572,26 @@ class TablaSimbolosSemantica:
                     lineas.append(
                         f"      local {loc.nombre:<18} : {str(loc.tipo):<16} -> {loc.referencia_relativa()}"
                     )
+                self._informe_hijas(fn, lineas, nivel=1)
         lineas.append("========================================================================================")
         return "\n".join(lineas)
+
+    def _informe_hijas(self, fn: FirmaFuncion, lineas: List[str], nivel: int) -> None:
+        """Agrega al informe las funciones anidadas de 'fn' (solo si existen)."""
+        sangria = "    " * nivel
+        for hija in fn.hijas:
+            params = ", ".join(f"{t} {n or '_'}" for n, t in hija.parametros)
+            estado = "definida" if hija.definida else "solo prototipo"
+            lineas.append(
+                f"  {sangria}- anidada {hija.retorno} {hija.nombre_calificado}({params}) "
+                f"[{estado}, profundidad {hija.profundidad}, ENTER {hija.tam_locales}]"
+            )
+            for loc in hija.simbolos_locales:
+                lineas.append(
+                    f"  {sangria}    local {loc.nombre:<14} : {str(loc.tipo):<16} -> "
+                    f"{loc.referencia_relativa()} (prof {loc.profundidad})"
+                )
+            self._informe_hijas(hija, lineas, nivel + 1)
 
 
 @dataclass
@@ -491,6 +636,16 @@ class AnalizadorSemantico(VisitanteAST):
         self._profundidad_bucle: int = 0
         self._profundidad_switch: int = 0
 
+        # SPL v3 (RTE): anidamiento léxico de funciones
+        self._profundidad_actual: int = PROFUNDIDAD_GLOBAL
+        # Pila de espacios de nombres de funciones visibles: [globales, hijas de f, hijas de g, ...]
+        self._pila_funciones: List[Dict[str, FirmaFuncion]] = [self.tabla.funciones]
+        # id(DefinicionFuncion) -> (firma, parámetros) pre-registrados de una función
+        # anidada; None si el pre-registro ya reportó un error para ese nodo.
+        self._cuerpos_anidados: Dict[
+            int, Optional[Tuple[FirmaFuncion, List[Tuple[Optional[str], TipoResuelto]]]]
+        ] = {}
+
     def analizar(self, programa: ProgramaAST) -> ResultadoSemantico:
         """Ejecuta el análisis semántico completo sobre un ProgramaAST."""
         self.tabla = TablaSimbolosSemantica()
@@ -500,6 +655,9 @@ class AnalizadorSemantico(VisitanteAST):
         self._tiene_return_en_funcion = False
         self._profundidad_bucle = 0
         self._profundidad_switch = 0
+        self._profundidad_actual = PROFUNDIDAD_GLOBAL
+        self._pila_funciones = [self.tabla.funciones]
+        self._cuerpos_anidados = {}
 
         self._registrar_intrinsecas()
         self.visitar(programa)
@@ -573,6 +731,16 @@ class AnalizadorSemantico(VisitanteAST):
             )
             return expr, False
 
+        # SPL v3: 'null' solo es asignable a una referencia escalar 'ref T'
+        if origen.es_null:
+            if destino.es_ref and destino.es_escalar:
+                return expr, True
+            self._reportar(
+                nodo_error,
+                f"'null' solo puede asignarse a una referencia 'ref T' en {contexto} (destino '{destino}')",
+            )
+            return expr, False
+
         # Cadenas hacia string o char[]
         if destino.es_string and (origen.es_string or (origen.base == "char" and origen.es_arreglo)):
             return expr, True
@@ -624,7 +792,11 @@ class AnalizadorSemantico(VisitanteAST):
                     f"argumento #{indice_param} de '{nombre_fn}': se esperaba '{param_tipo}' y se recibio '{arg_tipo}'",
                 )
                 return arg_expr
-            if arg_tipo.base != param_tipo.base or arg_tipo.es_tda != param_tipo.es_tda:
+            if (
+                arg_tipo.base != param_tipo.base
+                or arg_tipo.es_tda != param_tipo.es_tda
+                or not arg_tipo.con_dimensiones(()).mismo_tipo(param_tipo.con_dimensiones(()))
+            ):
                 self._reportar(
                     nodo_error,
                     f"argumento #{indice_param} de '{nombre_fn}': tipo base incompatible '{arg_tipo}' para '{param_tipo}'",
@@ -688,12 +860,7 @@ class AnalizadorSemantico(VisitanteAST):
             if alias.tipo.es_void and not permitir_void:
                 self._reportar(esp, f"el alias '{esp.nombre}' resuelve a 'void' y no es valido aqui")
                 return TIPO_ERROR
-            base_tipo = TipoResuelto(
-                base=alias.tipo.base,
-                dimensiones=alias.tipo.dimensiones,
-                es_const=es_const or alias.tipo.es_const,
-                clase_tda=alias.tipo.clase_tda,
-            )
+            base_tipo = alias.tipo.con_const(es_const or alias.tipo.es_const)
             esp.simbolo = alias
         else:
             self._reportar(esp, f"categoria de tipo desconocida: '{esp.categoria}'")
@@ -709,13 +876,50 @@ class AnalizadorSemantico(VisitanteAST):
             )
             dims_finales = dims_finales[:2]
 
-        resuelto = TipoResuelto(
-            base=base_tipo.base,
-            dimensiones=dims_finales,
-            es_const=base_tipo.es_const,
-            clase_tda=base_tipo.clase_tda,
-        )
+        resuelto = base_tipo.con_dimensiones(dims_finales)
         esp.tipo_inferido = str(resuelto)
+        return resuelto
+
+    def _resolver_tipo(
+        self,
+        tipo: TipoDeclaracion,
+        dimensiones_extra: Sequence[Optional[int]] = (),
+        permitir_void: bool = False,
+    ) -> TipoResuelto:
+        """
+        Resuelve cualquier TipoDeclaracion de SPL v3: un EspecificadorTipo clásico
+        o una referencia 'ref T' (TipoRef), que mide 8 B y apunta al montículo.
+        """
+        if not isinstance(tipo, TipoRef):
+            return self._resolver_especificador_tipo(
+                tipo, dimensiones_extra=dimensiones_extra, permitir_void=permitir_void
+            )
+
+        # 'ref T' admite T recursivo aunque el TDA aún no esté completo
+        # (struct Nodo { int dato; ref Nodo sig; };): la referencia mide 8 B.
+        referido = self._resolver_tipo(tipo.tipo, permitir_void=False)
+        if referido == TIPO_ERROR:
+            return TIPO_ERROR
+        if referido.es_arreglo:
+            self._reportar(
+                tipo,
+                f"'ref' debe apuntar a un tipo escalar o TDA, no a un arreglo '{referido}'",
+            )
+            return TIPO_ERROR
+        dims = tuple(dimensiones_extra)
+        if len(dims) > 2:
+            self._reportar(
+                tipo,
+                f"solo se admiten vectores 1D y matrices 2D (se obtuvieron {len(dims)} dimensiones)",
+            )
+            dims = dims[:2]
+        resuelto = TipoResuelto(
+            base="ref",
+            dimensiones=dims,
+            es_const=tipo.es_const,
+            referido=referido.sin_const(),
+        )
+        tipo.tipo_inferido = str(resuelto)
         return resuelto
 
     def _evaluar_constante_entera(self, expr: Optional[Expresion]) -> Optional[int]:
@@ -735,6 +939,7 @@ class AnalizadorSemantico(VisitanteAST):
             sim = self.tabla.ambitos.buscar(expr.nombre)
             if sim is not None and sim.es_const and sim.tipo.es_entero and sim.valor_constante is not None:
                 self._anotar(expr, sim.tipo, sim)
+                self._anotar_nivel(expr, sim)
                 return int(sim.valor_constante)
             return None
         if isinstance(expr, Sizeof):
@@ -824,12 +1029,16 @@ class AnalizadorSemantico(VisitanteAST):
         if isinstance(expr, AccesoIndice):
             return self._es_lvalue(expr.base)
         if isinstance(expr, AccesoCampo):
-            return self._es_lvalue(expr.base)
+            # p->campo designa memoria del montículo: siempre es lvalue.
+            return expr.por_puntero or self._es_lvalue(expr.base)
         return False
 
     def _simbolo_raiz_lvalue(self, expr: Expresion) -> Optional[SimboloVariable]:
         actual: Any = expr
         while isinstance(actual, (AccesoIndice, AccesoCampo)):
+            if isinstance(actual, AccesoCampo) and actual.por_puntero:
+                # El objeto apuntado no hereda el 'const' de la variable referencia.
+                return None
             actual = actual.base
         if isinstance(actual, Identificador) and isinstance(actual.simbolo, SimboloVariable):
             return actual.simbolo
@@ -897,7 +1106,7 @@ class AnalizadorSemantico(VisitanteAST):
             nombres_vistos.add(campo.nombre)
 
             dims = self._evaluar_dimensiones(campo.dimensiones, campo, permitir_abierta_primera=False)
-            tipo_campo = self._resolver_especificador_tipo(
+            tipo_campo = self._resolver_tipo(
                 campo.tipo, dimensiones_extra=dims, permitir_void=False
             )
             if tipo_campo == TIPO_ERROR:
@@ -944,7 +1153,7 @@ class AnalizadorSemantico(VisitanteAST):
             return TIPO_ERROR
 
         dims = self._evaluar_dimensiones(nodo.dimensiones, nodo, permitir_abierta_primera=False)
-        tipo_res = self._resolver_especificador_tipo(
+        tipo_res = self._resolver_tipo(
             nodo.tipo, dimensiones_extra=dims, permitir_void=False
         )
         if tipo_res == TIPO_ERROR:
@@ -955,7 +1164,7 @@ class AnalizadorSemantico(VisitanteAST):
         return self._anotar(nodo, tipo_res, alias)
 
     def visitar_DeclaracionVariable(self, nodo: DeclaracionVariable) -> TipoResuelto:
-        tipo_base_preliminar = self._resolver_especificador_tipo(
+        tipo_base_preliminar = self._resolver_tipo(
             nodo.tipo, dimensiones_extra=(), permitir_void=False
         )
         if tipo_base_preliminar == TIPO_ERROR:
@@ -966,7 +1175,7 @@ class AnalizadorSemantico(VisitanteAST):
 
         return self._anotar(nodo, tipo_base_preliminar)
 
-    def _analizar_declarador(self, esp_tipo: EspecificadorTipo, decl: Declarador) -> Optional[SimboloVariable]:
+    def _analizar_declarador(self, esp_tipo: TipoDeclaracion, decl: Declarador) -> Optional[SimboloVariable]:
         # 1. Verificar redeclaración en el ámbito actual y colisión global con funciones
         if self.tabla.ambitos.buscar_local(decl.nombre) is not None:
             self._reportar(decl, f"variable redeclarada en el mismo ambito: '{decl.nombre}'", simbolo=decl.nombre)
@@ -986,7 +1195,7 @@ class AnalizadorSemantico(VisitanteAST):
             decl,
             permitir_abierta_primera=tiene_lista,
         )
-        tipo_var = self._resolver_especificador_tipo(esp_tipo, dimensiones_extra=dims, permitir_void=False)
+        tipo_var = self._resolver_tipo(esp_tipo, dimensiones_extra=dims, permitir_void=False)
         if tipo_var == TIPO_ERROR:
             return None
 
@@ -1006,12 +1215,7 @@ class AnalizadorSemantico(VisitanteAST):
         # Si quedó alguna dimensión abierta sin resolver (error previo), normalizar a 1 para layout
         if any(d is None for d in tipo_var.dimensiones):
             dims_seguras = tuple(1 if d is None else d for d in tipo_var.dimensiones)
-            tipo_var = TipoResuelto(
-                base=tipo_var.base,
-                dimensiones=dims_seguras,
-                es_const=tipo_var.es_const,
-                clase_tda=tipo_var.clase_tda,
-            )
+            tipo_var = tipo_var.con_dimensiones(dims_seguras)
 
         # 5. Calcular ubicación y desplazamiento alineado a 8 bytes
         tam = tipo_var.tamano_bytes(self.tabla.tipos)
@@ -1050,6 +1254,12 @@ class AnalizadorSemantico(VisitanteAST):
             valor_constante=valor_constante,
             linea=decl.linea,
             columna=decl.columna,
+            profundidad=PROFUNDIDAD_GLOBAL if ubicacion == "global" else self._profundidad_actual,
+            funcion=(
+                self._funcion_actual.nombre_calificado
+                if ubicacion != "global" and self._funcion_actual is not None
+                else None
+            ),
         )
         self.tabla.ambitos.insertar(simbolo)
         if ubicacion == "global":
@@ -1099,12 +1309,7 @@ class AnalizadorSemantico(VisitanteAST):
                 tam_cad = len(init.valor) + 1
                 dim0 = tipo_var.dimensiones[0]
                 if dim0 is None:
-                    tipo_var = TipoResuelto(
-                        base=tipo_var.base,
-                        dimensiones=(tam_cad,),
-                        es_const=tipo_var.es_const,
-                        clase_tda=tipo_var.clase_tda,
-                    )
+                    tipo_var = tipo_var.con_dimensiones((tam_cad,))
                 elif tam_cad > dim0:
                     self._reportar(
                         init,
@@ -1122,19 +1327,14 @@ class AnalizadorSemantico(VisitanteAST):
             n_elems = len(init.elementos)
             dim0 = tipo_var.dimensiones[0]
             if dim0 is None:
-                tipo_var = TipoResuelto(
-                    base=tipo_var.base,
-                    dimensiones=(n_elems,),
-                    es_const=tipo_var.es_const,
-                    clase_tda=tipo_var.clase_tda,
-                )
+                tipo_var = tipo_var.con_dimensiones((n_elems,))
             elif n_elems > dim0:
                 self._reportar(
                     init,
                     f"demasiados elementos ({n_elems}) para el arreglo '{decl.nombre}[{dim0}]'",
                 )
 
-            tipo_elem = TipoResuelto(base=tipo_var.base, clase_tda=tipo_var.clase_tda)
+            tipo_elem = replace(tipo_var, dimensiones=(), es_const=False)
             for idx, elem in enumerate(init.elementos):
                 if isinstance(elem, ListaInicializadores):
                     self._reportar(elem, f"no se esperaba sublista en elemento #{idx} del vector '{decl.nombre}'")
@@ -1158,12 +1358,7 @@ class AnalizadorSemantico(VisitanteAST):
         filas_init = len(init.elementos)
         dim_f, dim_c = tipo_var.dimensiones
         if dim_f is None:
-            tipo_var = TipoResuelto(
-                base=tipo_var.base,
-                dimensiones=(filas_init, dim_c),
-                es_const=tipo_var.es_const,
-                clase_tda=tipo_var.clase_tda,
-            )
+            tipo_var = tipo_var.con_dimensiones((filas_init, dim_c))
             dim_f = filas_init
         elif filas_init > dim_f:
             self._reportar(
@@ -1171,7 +1366,7 @@ class AnalizadorSemantico(VisitanteAST):
                 f"demasiadas filas ({filas_init}) para la matriz '{decl.nombre}[{dim_f}][{dim_c}]'",
             )
 
-        tipo_elem = TipoResuelto(base=tipo_var.base, clase_tda=tipo_var.clase_tda)
+        tipo_elem = replace(tipo_var, dimensiones=(), es_const=False)
         for i, fila in enumerate(init.elementos):
             if not isinstance(fila, ListaInicializadores):
                 self._reportar(fila, f"la fila {i} de la matriz '{decl.nombre}' debe ser una lista '{{...}}'")
@@ -1190,26 +1385,19 @@ class AnalizadorSemantico(VisitanteAST):
                     t_e, tipo_elem, elem, elem, contexto=f"elemento [{i}][{j}] de '{decl.nombre}'"
                 )
                 fila.elementos[j] = nuevo_e
-            self._anotar(fila, TipoResuelto(base=tipo_var.base, dimensiones=(dim_c,), clase_tda=tipo_var.clase_tda))
+            self._anotar(fila, replace(tipo_var, dimensiones=(dim_c,), es_const=False))
 
         self._anotar(init, tipo_var)
         return tipo_var, None
 
-    def visitar_DefinicionFuncion(self, nodo: DefinicionFuncion) -> TipoResuelto:
-        # 1. Resolver tipo de retorno (void permitido)
-        tipo_ret = self._resolver_especificador_tipo(
-            nodo.tipo_retorno, dimensiones_extra=(), permitir_void=True
-        )
+    def _resolver_firma(
+        self, nodo: DefinicionFuncion
+    ) -> Tuple[TipoResuelto, List[Tuple[Optional[str], TipoResuelto]]]:
+        """Resuelve tipo de retorno y parámetros de una definición o prototipo."""
+        # 1. Tipo de retorno (void permitido; 'ref T' también)
+        tipo_ret = self._resolver_tipo(nodo.tipo_retorno, dimensiones_extra=(), permitir_void=True)
 
-        # 2. Verificar que no colisione con una variable global
-        if self.tabla.ambitos.pila[0].get(nodo.nombre) is not None:
-            self._reportar(
-                nodo,
-                f"el nombre de funcion '{nodo.nombre}' colisiona con una variable global",
-                simbolo=nodo.nombre,
-            )
-
-        # 3. Resolver tipos de parámetros
+        # 2. Tipos de parámetros
         params_resueltos: List[Tuple[Optional[str], TipoResuelto]] = []
         nombres_params: set[str] = set()
         for param in nodo.parametros:
@@ -1231,28 +1419,48 @@ class AnalizadorSemantico(VisitanteAST):
                 permitir_abierta_primera=True,
                 permitir_abiertas_todas=True,
             )
-            tipo_p = self._resolver_especificador_tipo(
-                param.tipo, dimensiones_extra=dims_p, permitir_void=False
-            )
+            tipo_p = self._resolver_tipo(param.tipo, dimensiones_extra=dims_p, permitir_void=False)
             params_resueltos.append((param.nombre, tipo_p))
             self._anotar(param, tipo_p)
+        return tipo_ret, params_resueltos
 
-        # 4. Registrar o contrastar contra prototipo/definición previa
+    @staticmethod
+    def _firmas_coinciden(
+        previa: FirmaFuncion,
+        tipo_ret: TipoResuelto,
+        params: List[Tuple[Optional[str], TipoResuelto]],
+    ) -> bool:
+        return (
+            previa.retorno.mismo_tipo(tipo_ret, ignorar_const=True)
+            and previa.aridad == len(params)
+            and all(
+                t_prev.mismo_tipo(t_act, ignorar_const=True)
+                for (_, t_prev), (_, t_act) in zip(previa.parametros, params)
+            )
+        )
+
+    def visitar_DefinicionFuncion(self, nodo: DefinicionFuncion) -> TipoResuelto:
+        # SPL v3: una definición dentro del cuerpo de otra función es anidada.
+        if self._funcion_actual is not None:
+            return self._visitar_definicion_anidada(nodo)
+
+        tipo_ret, params_resueltos = self._resolver_firma(nodo)
+
+        # Verificar que no colisione con una variable global
+        if self.tabla.ambitos.pila[0].get(nodo.nombre) is not None:
+            self._reportar(
+                nodo,
+                f"el nombre de funcion '{nodo.nombre}' colisiona con una variable global",
+                simbolo=nodo.nombre,
+            )
+
+        # Registrar o contrastar contra prototipo/definición previa
         previa = self.tabla.funciones.get(nodo.nombre)
         if previa is not None:
             if previa.definida and not nodo.es_prototipo:
                 self._reportar(nodo, f"funcion redefinida: '{nodo.nombre}'", simbolo=nodo.nombre)
                 return TIPO_ERROR
-            # Comprobar coincidencia de firma
-            firma_ok = (
-                previa.retorno.mismo_tipo(tipo_ret, ignorar_const=True)
-                and previa.aridad == len(params_resueltos)
-                and all(
-                    t_prev.mismo_tipo(t_act, ignorar_const=True)
-                    for (_, t_prev), (_, t_act) in zip(previa.parametros, params_resueltos)
-                )
-            )
-            if not firma_ok:
+            if not self._firmas_coinciden(previa, tipo_ret, params_resueltos):
                 self._reportar(
                     nodo,
                     f"declaracion de '{nodo.nombre}' incompatible con su prototipo previo",
@@ -1273,6 +1481,7 @@ class AnalizadorSemantico(VisitanteAST):
                 definida=not nodo.es_prototipo,
                 linea=nodo.linea,
                 columna=nodo.columna,
+                profundidad=PROFUNDIDAD_PRIMER_NIVEL,
             )
             self.tabla.funciones[nodo.nombre] = firma
 
@@ -1282,15 +1491,137 @@ class AnalizadorSemantico(VisitanteAST):
         if nodo.es_prototipo or nodo.cuerpo is None:
             return tipo_ret
 
-        # 5. Analizar cuerpo de la función en su propio ámbito
+        self._analizar_cuerpo_funcion(nodo, firma, params_resueltos)
+        return tipo_ret
+
+    def _preregistrar_anidadas(
+        self, nodo_padre: DefinicionFuncion, padre: FirmaFuncion
+    ) -> Dict[str, FirmaFuncion]:
+        """
+        Registra (antes de recorrer el cuerpo) las funciones anidadas declaradas en
+        el bloque principal de 'padre'. Así las hermanas se ven entre sí sin importar
+        el orden (exchange puede llamarse desde partition) y la recursión funciona.
+        Devuelve el espacio de nombres de funciones hijas de 'padre'.
+        """
+        espacio: Dict[str, FirmaFuncion] = {}
+        assert nodo_padre.cuerpo is not None
+        for elem in nodo_padre.cuerpo.elementos:
+            if not isinstance(elem, DefinicionFuncion):
+                continue
+            tipo_ret, params = self._resolver_firma(elem)
+            previa = espacio.get(elem.nombre)
+            if previa is not None:
+                if previa.definida and not elem.es_prototipo:
+                    self._reportar(
+                        elem,
+                        f"funcion anidada redefinida: '{elem.nombre}' en '{padre.nombre_calificado}'",
+                        simbolo=elem.nombre,
+                    )
+                    self._cuerpos_anidados[id(elem)] = None
+                    continue
+                if not self._firmas_coinciden(previa, tipo_ret, params):
+                    self._reportar(
+                        elem,
+                        f"declaracion de '{elem.nombre}' incompatible con su prototipo previo",
+                        simbolo=elem.nombre,
+                    )
+                    self._cuerpos_anidados[id(elem)] = None
+                    continue
+                firma = previa
+                if not elem.es_prototipo:
+                    firma.parametros = params
+                    firma.definida = True
+                    firma.linea = elem.linea
+                    firma.columna = elem.columna
+            else:
+                firma = FirmaFuncion(
+                    nombre=elem.nombre,
+                    retorno=tipo_ret,
+                    parametros=params,
+                    definida=not elem.es_prototipo,
+                    linea=elem.linea,
+                    columna=elem.columna,
+                    profundidad=padre.profundidad + 1,
+                    nombre_calificado=f"{padre.nombre_calificado}.{elem.nombre}",
+                    padre=padre,
+                )
+                espacio[elem.nombre] = firma
+                padre.hijas.append(firma)
+                self.tabla.funciones_anidadas[firma.nombre_calificado] = firma
+            self._cuerpos_anidados[id(elem)] = (firma, params)
+
+        for firma in espacio.values():
+            if not firma.definida:
+                self.errores.append(
+                    ErrorSemantico(
+                        linea=firma.linea,
+                        columna=firma.columna,
+                        mensaje=(
+                            "funcion anidada declarada como prototipo y nunca definida: "
+                            f"'{firma.nombre_calificado}'"
+                        ),
+                        simbolo=firma.nombre,
+                    )
+                )
+        return espacio
+
+    def _visitar_definicion_anidada(self, nodo: DefinicionFuncion) -> TipoResuelto:
+        assert self._funcion_actual is not None
+        if id(nodo) not in self._cuerpos_anidados:
+            # Solo se pre-registran las del bloque principal; esta está en un bloque interno.
+            self._reportar(
+                nodo,
+                f"la funcion anidada '{nodo.nombre}' debe declararse en el bloque principal de "
+                f"'{self._funcion_actual.nombre_calificado}'",
+                simbolo=nodo.nombre,
+            )
+            return self._anotar(nodo, TIPO_ERROR)
+
+        entrada = self._cuerpos_anidados[id(nodo)]
+        if entrada is None:  # error ya reportado en el pre-registro
+            return self._anotar(nodo, TIPO_ERROR)
+        firma, params = entrada
+
+        if self.tabla.ambitos.buscar_local(nodo.nombre) is not None:
+            self._reportar(
+                nodo,
+                f"el nombre de funcion '{nodo.nombre}' colisiona con una variable local de "
+                f"'{self._funcion_actual.nombre_calificado}'",
+                simbolo=nodo.nombre,
+            )
+
+        self._anotar(nodo, firma.retorno, firma)
+        if nodo.es_prototipo or nodo.cuerpo is None:
+            return firma.retorno
+
+        self._analizar_cuerpo_funcion(nodo, firma, params)
+        return firma.retorno
+
+    def _analizar_cuerpo_funcion(
+        self,
+        nodo: DefinicionFuncion,
+        firma: FirmaFuncion,
+        params_resueltos: List[Tuple[Optional[str], TipoResuelto]],
+    ) -> None:
+        """Analiza el cuerpo de una función (de primer nivel o anidada) en su propio marco."""
+        assert nodo.cuerpo is not None
+        tipo_ret = firma.retorno
+
         funcion_previa = self._funcion_actual
         offset_previo = self._offset_local_actual
         return_previo = self._tiene_return_en_funcion
+        profundidad_previa = self._profundidad_actual
+        bucle_previo = self._profundidad_bucle
+        switch_previo = self._profundidad_switch
 
         self._funcion_actual = firma
         self._offset_local_actual = 0
         self._tiene_return_en_funcion = False
+        self._profundidad_actual = firma.profundidad
+        self._profundidad_bucle = 0
+        self._profundidad_switch = 0
         self.tabla.ambitos.abrir()
+        self._pila_funciones.append({})
 
         try:
             for idx, (param_nodo, (p_nombre, p_tipo)) in enumerate(zip(nodo.parametros, params_resueltos)):
@@ -1302,7 +1633,7 @@ class AnalizadorSemantico(VisitanteAST):
                     despl = idx  # 0->R1, 1->R2, 2->R3, 3->R4
                 else:
                     base_rel = "R7/BP"
-                    despl = 16 + 8 * (idx - 4)  # [BP + 16], [BP + 24], ...
+                    despl = DESPLAZAMIENTO_ARGS_PILA + 8 * (idx - 4)
                 sim_p = SimboloVariable(
                     nombre=p_nombre,
                     tipo=p_tipo,
@@ -1314,10 +1645,15 @@ class AnalizadorSemantico(VisitanteAST):
                     por_referencia=es_ref,
                     linea=param_nodo.linea,
                     columna=param_nodo.columna,
+                    profundidad=firma.profundidad,
+                    funcion=firma.nombre_calificado,
                 )
                 self.tabla.ambitos.insertar(sim_p)
                 firma.simbolos_parametros.append(sim_p)
                 self._anotar(param_nodo, p_tipo, sim_p)
+
+            # Hijas visibles en todo el cuerpo (y en el de sus hermanas)
+            self._pila_funciones[-1] = self._preregistrar_anidadas(nodo, firma)
 
             # Recorrer directamente los elementos del bloque de la función (sin abrir doble ámbito)
             for elem in nodo.cuerpo.elementos:
@@ -1333,12 +1669,36 @@ class AnalizadorSemantico(VisitanteAST):
                     simbolo=nodo.nombre,
                 )
         finally:
+            self._pila_funciones.pop()
             self.tabla.ambitos.cerrar()
             self._funcion_actual = funcion_previa
             self._offset_local_actual = offset_previo
             self._tiene_return_en_funcion = return_previo
+            self._profundidad_actual = profundidad_previa
+            self._profundidad_bucle = bucle_previo
+            self._profundidad_switch = switch_previo
 
-        return tipo_ret
+    def _buscar_funcion(self, nombre: str) -> Optional[FirmaFuncion]:
+        """Resolución léxica de funciones: de la más interna a la global."""
+        for espacio in reversed(self._pila_funciones):
+            firma = espacio.get(nombre)
+            if firma is not None:
+                return firma
+        return None
+
+    def _anotar_nivel(self, nodo: NodoAST, sim: SimboloVariable) -> None:
+        """
+        Anota delta_nivel = prof_uso - prof_def. Con 0 el símbolo es local de la
+        función en curso (o global, direccionado por DATOS); con k > 0 el generador
+        debe seguir k enlaces de acceso (o usar display[prof_def]).
+        """
+        if sim.ubicacion == "global":
+            nodo.delta_nivel = 0
+            return
+        delta = self._profundidad_actual - sim.profundidad
+        nodo.delta_nivel = delta
+        if delta > 0:
+            sim.accedido_desde_anidada = True
 
     # --- Visitantes: Bloques y Control de Flujo ------------------------------
 
@@ -1450,9 +1810,14 @@ class AnalizadorSemantico(VisitanteAST):
 
         return self._anotar(nodo, tipo_dest)
 
+    @staticmethod
+    def _es_valor_logico(tipo: TipoResuelto) -> bool:
+        """Escalares numéricos/bool y, en SPL v3, referencias escalares (p != null)."""
+        return tipo.es_numerico or (tipo.es_ref and tipo.es_escalar)
+
     def _verificar_condicion(self, expr: Expresion, nombre_estructura: str) -> None:
         tipo = self._analizar_expresion(expr)
-        if tipo != TIPO_ERROR and not tipo.es_numerico:
+        if tipo != TIPO_ERROR and not self._es_valor_logico(tipo):
             self._reportar(
                 expr,
                 f"la condicion de '{nombre_estructura}' debe ser booleana o numerica (se encontro '{tipo}')",
@@ -1624,6 +1989,26 @@ class AnalizadorSemantico(VisitanteAST):
                 return self._anotar(nodo, TIPO_ERROR)
             return self._anotar(nodo, TIPO_INT)
 
+        # 3a. Igualdad entre referencias (SPL v3): ref T == ref T, ref T == null, null == null
+        if op in OPERADORES_IGUALDAD_BIN and (
+            t_izq.es_ref or t_izq.es_null or t_der.es_ref or t_der.es_null
+        ):
+            ref_izq = t_izq.es_ref and t_izq.es_escalar
+            ref_der = t_der.es_ref and t_der.es_escalar
+            compatibles = (
+                (t_izq.es_null and (t_der.es_null or ref_der))
+                or (t_der.es_null and ref_izq)
+                or (ref_izq and ref_der and t_izq.mismo_tipo(t_der, ignorar_const=True))
+            )
+            if not compatibles:
+                self._reportar(
+                    nodo,
+                    f"el operador '{op}' solo compara referencias del mismo tipo o con 'null' "
+                    f"(se encontro '{t_izq}' y '{t_der}')",
+                )
+                return self._anotar(nodo, TIPO_ERROR)
+            return self._anotar(nodo, TIPO_BOOL)
+
         # 3. Relacionales (<, <=, >, >=) e Igualdad (==, !=)
         if op in OPERADORES_RELACIONALES_BIN or op in OPERADORES_IGUALDAD_BIN:
             if not (t_izq.es_numerico and t_der.es_numerico):
@@ -1641,7 +2026,7 @@ class AnalizadorSemantico(VisitanteAST):
 
         # 4. Lógicos (&&, ||)
         if op in OPERADORES_LOGICOS_BIN:
-            if not (t_izq.es_numerico and t_der.es_numerico):
+            if not (self._es_valor_logico(t_izq) and self._es_valor_logico(t_der)):
                 self._reportar(
                     nodo,
                     f"el operador logico '{op}' requiere operandos escalares (se encontro '{t_izq}' y '{t_der}')",
@@ -1668,7 +2053,7 @@ class AnalizadorSemantico(VisitanteAST):
             return self._anotar(nodo, TIPO_FLOAT if t_op.es_flotante else TIPO_INT)
 
         if op == "!":
-            if not t_op.es_numerico:
+            if not self._es_valor_logico(t_op):
                 self._reportar(
                     nodo,
                     f"el operador '!' requiere un operando booleano o numerico (se encontro '{t_op}')",
@@ -1689,8 +2074,8 @@ class AnalizadorSemantico(VisitanteAST):
         return self._anotar(nodo, TIPO_ERROR)
 
     def visitar_Sizeof(self, nodo: Sizeof) -> TipoResuelto:
-        if isinstance(nodo.objetivo, EspecificadorTipo):
-            tipo_obj = self._resolver_especificador_tipo(nodo.objetivo, permitir_void=False)
+        if isinstance(nodo.objetivo, (EspecificadorTipo, TipoRef)):
+            tipo_obj = self._resolver_tipo(nodo.objetivo, permitir_void=False)
         else:
             tipo_obj = self._analizar_expresion(nodo.objetivo)
 
@@ -1720,12 +2105,7 @@ class AnalizadorSemantico(VisitanteAST):
             )
             return self._anotar(nodo, TIPO_ERROR)
 
-        tipo_res = TipoResuelto(
-            base=t_base.base,
-            dimensiones=t_base.dimensiones[1:],
-            es_const=t_base.es_const,
-            clase_tda=t_base.clase_tda,
-        )
+        tipo_res = t_base.con_dimensiones(t_base.dimensiones[1:])
         return self._anotar(nodo, tipo_res, nodo.base.simbolo)
 
     def visitar_AccesoCampo(self, nodo: AccesoCampo) -> TipoResuelto:
@@ -1733,17 +2113,51 @@ class AnalizadorSemantico(VisitanteAST):
         if t_base == TIPO_ERROR:
             return self._anotar(nodo, TIPO_ERROR)
 
-        if not t_base.es_tda or not t_base.es_escalar:
-            self._reportar(
-                nodo,
-                f"el acceso al campo '.{nodo.campo}' requiere una instancia de TDA (se encontro '{t_base}')",
-                simbolo=nodo.campo,
-            )
-            return self._anotar(nodo, TIPO_ERROR)
+        if nodo.por_puntero:
+            # p->campo: p debe ser 'ref TDA' (escalar)
+            if t_base.es_null:
+                self._reportar(
+                    nodo,
+                    f"no se puede acceder a '->{nodo.campo}' sobre 'null'",
+                    simbolo=nodo.campo,
+                )
+                return self._anotar(nodo, TIPO_ERROR)
+            if not t_base.es_ref_a_tda:
+                sugerencia = (
+                    f"; para una instancia de TDA use '.{nodo.campo}'"
+                    if t_base.es_tda and t_base.es_escalar
+                    else ""
+                )
+                self._reportar(
+                    nodo,
+                    f"el operador '->' requiere una referencia 'ref' a un TDA (se encontro '{t_base}'){sugerencia}",
+                    simbolo=nodo.campo,
+                )
+                return self._anotar(nodo, TIPO_ERROR)
+            assert t_base.referido is not None
+            t_tda = t_base.referido
+            const_heredado = False  # el objeto del montículo no hereda el const de la variable
+        else:
+            if t_base.es_ref:
+                self._reportar(
+                    nodo,
+                    f"'{t_base}' es una referencia: use '->{nodo.campo}' en lugar de '.{nodo.campo}'",
+                    simbolo=nodo.campo,
+                )
+                return self._anotar(nodo, TIPO_ERROR)
+            if not t_base.es_tda or not t_base.es_escalar:
+                self._reportar(
+                    nodo,
+                    f"el acceso al campo '.{nodo.campo}' requiere una instancia de TDA (se encontro '{t_base}')",
+                    simbolo=nodo.campo,
+                )
+                return self._anotar(nodo, TIPO_ERROR)
+            t_tda = t_base
+            const_heredado = t_base.es_const
 
-        desc_tda = self.tabla.tipos.get(t_base.base)
+        desc_tda = self.tabla.tipos.get(t_tda.base)
         if desc_tda is None:
-            self._reportar(nodo, f"TDA no definido: '{t_base.base}'", simbolo=t_base.base)
+            self._reportar(nodo, f"TDA no definido: '{t_tda.base}'", simbolo=t_tda.base)
             return self._anotar(nodo, TIPO_ERROR)
 
         desc_campo = desc_tda.obtener_campo(nodo.campo)
@@ -1755,7 +2169,7 @@ class AnalizadorSemantico(VisitanteAST):
             )
             return self._anotar(nodo, TIPO_ERROR)
 
-        tipo_campo = desc_campo.tipo.con_const(desc_campo.tipo.es_const or t_base.es_const)
+        tipo_campo = desc_campo.tipo.con_const(desc_campo.tipo.es_const or const_heredado)
         return self._anotar(nodo, tipo_campo, desc_campo)
 
     def visitar_LlamadaFuncion(self, nodo: LlamadaFuncion) -> TipoResuelto:
@@ -1764,12 +2178,22 @@ class AnalizadorSemantico(VisitanteAST):
             self._reportar(nodo, "la expresion invocada no es un nombre de funcion valido")
             return self._anotar(nodo, TIPO_ERROR)
 
-        firma = self.tabla.funciones.get(nombre_fn)
+        firma = self._buscar_funcion(nombre_fn)
         if firma is None:
             self._reportar(nodo, f"funcion no declarada: '{nombre_fn}'", simbolo=nombre_fn)
             for arg in nodo.argumentos:
                 self._analizar_expresion(arg)
             return self._anotar(nodo, TIPO_ERROR)
+
+        if not firma.es_intrinseca:
+            # Casos de Aho (Fig. 7.11): con np = prof. del llamador y nq = prof. del
+            # llamado, el enlace de acceso del llamado se obtiene siguiendo
+            # np - nq + 1 enlaces desde el marco del llamador
+            # (0: hija directa -> BP actual; 1: hermana/recursión -> copiar enlace).
+            delta = self._profundidad_actual - firma.profundidad
+            nodo.profundidad_llamador = self._profundidad_actual
+            nodo.delta_nivel = delta
+            nodo.saltos_enlace = delta + 1
 
         if len(nodo.argumentos) != firma.aridad:
             self._reportar(
@@ -1797,7 +2221,46 @@ class AnalizadorSemantico(VisitanteAST):
         if sim is None:
             self._reportar(nodo, f"variable no declarada: '{nodo.nombre}'", simbolo=nodo.nombre)
             return self._anotar(nodo, TIPO_ERROR)
+        self._anotar_nivel(nodo, sim)
         return self._anotar(nodo, sim.tipo, sim)
+
+    # --- Visitantes SPL v3: memoria dinámica ---------------------------------
+
+    def visitar_ExprNull(self, nodo: ExprNull) -> TipoResuelto:
+        return self._anotar(nodo, TIPO_NULL)
+
+    def visitar_ExprNew(self, nodo: ExprNew) -> TipoResuelto:
+        """'new T' reserva tam(T) bytes en el montículo y produce 'ref T'."""
+        tipo_obj = self._resolver_tipo(nodo.tipo, permitir_void=False)
+        if tipo_obj == TIPO_ERROR:
+            return self._anotar(nodo, TIPO_ERROR)
+        if tipo_obj.es_arreglo:
+            self._reportar(
+                nodo,
+                f"'new' no admite arreglos ni matrices (se encontro '{tipo_obj}')",
+            )
+            return self._anotar(nodo, TIPO_ERROR)
+        tam = tipo_obj.tamano_bytes(self.tabla.tipos)
+        # simbolo = tamaño útil en bytes que el generador pasa a RT_ALLOC
+        return self._anotar(nodo, tipo_ref(tipo_obj.sin_const()), tam)
+
+    def visitar_SentenciaDelete(self, nodo: SentenciaDelete) -> TipoResuelto:
+        tipo = self._analizar_expresion(nodo.expresion)
+        if tipo == TIPO_ERROR:
+            return self._anotar(nodo, TIPO_ERROR)
+        if tipo.es_null:
+            self._reportar(nodo, "no se puede aplicar 'delete' sobre 'null'")
+            return self._anotar(nodo, TIPO_ERROR)
+        if not (tipo.es_ref and tipo.es_escalar):
+            self._reportar(
+                nodo,
+                f"'delete' requiere una referencia 'ref T' (se encontro '{tipo}')",
+            )
+            return self._anotar(nodo, TIPO_ERROR)
+        return self._anotar(nodo, TIPO_VOID, tipo.referido)
+
+    def visitar_SentenciaGC(self, nodo: SentenciaGC) -> TipoResuelto:
+        return self._anotar(nodo, TIPO_VOID)
 
     def visitar_LiteralEntero(self, nodo: LiteralEntero) -> TipoResuelto:
         return self._anotar(nodo, TIPO_INT)
