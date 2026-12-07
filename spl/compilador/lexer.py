@@ -42,6 +42,7 @@ from spl.compilador.tablas import GestorTablasSimbolos
 CAT_PALABRA_RESERVADA: int = 100     # KW (if, else, while, etc.)
 CAT_TIPO_PRIMITIVO: int = 110        # TYPE (int, float, char, void, bool)
 CAT_TIPO_ABSTRACTO: int = 120        # TDA / STRUCT (struct, tda, typedef, sizeof)
+CAT_MEMORIA_DINAMICA: int = 125      # MEMORIA / RTE (ref, new, delete, null, gc)
 CAT_IDENTIFICADOR: int = 150         # ID (variables, funciones, tipos)
 CAT_CONSTANTE_NUMERICA: int = 160    # NUMBER (enteros 64-bit y flotantes IEEE 754)
 CAT_CONSTANTE_BOOLEANA: int = 165    # BOOL_LIT (true, false - Taller 02 Literal b)
@@ -99,12 +100,22 @@ PALABRAS_RESERVADAS_BOOLEANAS: Dict[str, str] = {
     "false": "FALSE_LIT",
 }
 
+PALABRAS_RESERVADAS_MEMORIA: Dict[str, str] = {
+    # Referencias, montículo y recolección de basura (SPL v3 / Enigma-64 RTE)
+    "ref": "REF",             # Tipo referencia al montículo: ref Nodo p
+    "new": "NEW",             # Reserva dinámica en el heap: new Nodo
+    "delete": "DELETE",       # Liberación explícita: delete p;
+    "null": "NULL_LIT",       # Literal puntero nulo (0)
+    "gc": "GC",               # Invocación explícita al recolector: gc();
+}
+
 # Diccionario maestro de palabras reservadas
 PALABRAS_RESERVADAS: Dict[str, str] = {
     **PALABRAS_RESERVADAS_CONTROL,
     **PALABRAS_RESERVADAS_TIPOS,
     **PALABRAS_RESERVADAS_TDA,
     **PALABRAS_RESERVADAS_BOOLEANAS,
+    **PALABRAS_RESERVADAS_MEMORIA,
 }
 
 # Subcódigos ordinales para representación canónica en yylval
@@ -125,6 +136,10 @@ SUBCODIGOS_TDA: Dict[str, int] = {
 
 SUBCODIGOS_BOOLEANOS: Dict[str, int] = {
     "TRUE_LIT": 1, "FALSE_LIT": 2,
+}
+
+SUBCODIGOS_MEMORIA: Dict[str, int] = {
+    "REF": 1, "NEW": 2, "DELETE": 3, "NULL_LIT": 4, "GC": 5,
 }
 
 # Operadores (Integrante 5 + extensión Taller 02 Literal b): lexema -> token
@@ -230,6 +245,8 @@ def obtener_categoria_y_subcodigo(tipo_token: str) -> Tuple[int, int]:
         return CAT_TIPO_ABSTRACTO, SUBCODIGOS_TDA[tipo_token]
     if tipo_token in SUBCODIGOS_BOOLEANOS:
         return CAT_CONSTANTE_BOOLEANA, SUBCODIGOS_BOOLEANOS[tipo_token]
+    if tipo_token in SUBCODIGOS_MEMORIA:
+        return CAT_MEMORIA_DINAMICA, SUBCODIGOS_MEMORIA[tipo_token]
     if tipo_token == "ID":
         return CAT_IDENTIFICADOR, 1
     if tipo_token == "ENTERO_DEC":
@@ -369,6 +386,8 @@ class CompiladorLexer:
         "INT_TYPE", "FLOAT_TYPE", "VOID_TYPE", "CHAR_TYPE", "BOOL_TYPE", "CONST",
         # Tipos de Datos Abstractos
         "STRUCT", "TDA", "TYPEDEF", "SIZEOF",
+        # Referencias, montículo y recolección de basura (SPL v3 / RTE)
+        "REF", "NEW", "DELETE", "NULL_LIT", "GC",
         # Delimitadores de arreglos, matrices, bloques y expresiones
         "CORCHETE_IZQ",     # [ para arr[i] y matrix[r][c]
         "CORCHETE_DER",     # ]

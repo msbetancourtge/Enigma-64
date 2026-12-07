@@ -1,4 +1,4 @@
-/* GRAMATICA E-BNF DEL COMPILADOR SPL PARA ENIGMA-64 (Bottlecaps RR-UI) */
+/* GRAMATICA E-BNF v3 DEL COMPILADOR SPL PARA ENIGMA-64 RTE (Bottlecaps RR-UI) */
 
 Programa ::= DeclaracionExterna*
 DeclaracionExterna ::= DefinicionTDA | DefinicionTypedef | DeclaracionFuncion | DeclaracionVariable
@@ -7,8 +7,10 @@ DeclaracionExterna ::= DefinicionTDA | DefinicionTypedef | DeclaracionFuncion | 
 DefinicionTDA ::= ( 'struct' | 'tda' ) ID '{' CampoTDA+ '}' ';'
 CampoTDA ::= EspecificadorTipo ID Dimensiones ';'
 DefinicionTypedef ::= 'typedef' EspecificadorTipo ID Dimensiones ';'
-EspecificadorTipo ::= 'const'? TipoBase
+EspecificadorTipo ::= 'const'? ( TipoBase | TipoRef )
 TipoBase ::= 'int' | 'float' | 'bool' | 'char' | 'void' | ( 'struct' | 'tda' ) ID | TIPO_ID
+TipoRef ::= 'ref' TipoReferenciable
+TipoReferenciable ::= TipoBase | TipoRef | ID
 Dimensiones ::= ( '[' Expresion ']' )*
 DimensionesAbiertas ::= ( '[' Expresion? ']' )*
 
@@ -21,11 +23,12 @@ Inicializador ::= Expresion | '{' Inicializador ( ',' Inicializador )* ','? '}'
 DeclaracionFuncion ::= 'function'? EspecificadorTipo ID '(' ( Parametro ( ',' Parametro )* )? ')' ( Bloque | ';' )
 Parametro ::= EspecificadorTipo ID? DimensionesAbiertas
 
-/* 4. Sentencias */
+/* 4. Sentencias y procedimientos anidados */
 Bloque ::= '{' ElementoBloque* '}'
-ElementoBloque ::= DeclaracionVariable | Sentencia
+ElementoBloque ::= DeclaracionVariable | DeclaracionFuncion | Sentencia
 Sentencia ::= Bloque | ';' | SentenciaSimple ';' | SentenciaIf | SentenciaSwitch | SentenciaWhile
             | SentenciaDoWhile | SentenciaFor | SentenciaReturn | SentenciaBreak | SentenciaContinue
+            | SentenciaDelete | SentenciaGC
 SentenciaSimple ::= Expresion ( OpAsignacion Expresion | '++' | '--' )?
 OpAsignacion ::= '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>='
 SentenciaIf ::= 'if' '(' Expresion ')' 'then'? Sentencia ( 'else' Sentencia )?
@@ -39,6 +42,8 @@ ForInicial ::= EspecificadorTipo ID ( '=' Expresion )? | SentenciaSimple?
 SentenciaReturn ::= 'return' Expresion? ';'
 SentenciaBreak ::= 'break' ';'
 SentenciaContinue ::= 'continue' ';'
+SentenciaDelete ::= 'delete' Expresion ';'
+SentenciaGC ::= 'gc' '(' ')' ';'
 
 /* 5. Expresiones: 13 niveles de precedencia, asociatividad izquierda */
 Expresion ::= ExprOr
@@ -54,16 +59,17 @@ ExprAditiva ::= ExprMultiplicativa ( ( '+' | '-' ) ExprMultiplicativa )*
 ExprMultiplicativa ::= ExprUnaria ( ( '*' | '/' | '%' ) ExprUnaria )*
 ExprUnaria ::= ( '+' | '-' | '!' | '~' ) ExprUnaria
              | 'sizeof' '(' ( EspecificadorTipo | Expresion ) ')'
+             | 'new' TipoReferenciable
              | ExprPostfija
-ExprPostfija ::= ExprPrimaria ( '[' Expresion ']' | '.' ID | '(' ( Expresion ( ',' Expresion )* )? ')' )*
-ExprPrimaria ::= ID | LiteralConstante | '(' Expresion ')'
+ExprPostfija ::= ExprPrimaria ( '[' Expresion ']' | '.' ID | '->' ID | '(' ( Expresion ( ',' Expresion )* )? ')' )*
+ExprPrimaria ::= ID | LiteralConstante | 'null' | '(' Expresion ')'
 LiteralConstante ::= ENTERO_DEC | ENTERO_HEX | ENTERO_BIN | FLOTANTE | STRING | CHAR_LITERAL | 'true' | 'false'
 
 <?TOKENS?>
 
 /* 6. Lexico. Se aplica la coincidencia mas larga; las palabras reservadas tienen prioridad sobre ID:
    struct tda typedef const int float bool char void function if then else switch case default
-   while do for return break continue sizeof true false */
+   while do for return break continue sizeof true false ref new delete null gc */
 ID ::= [a-zA-Z_] [a-zA-Z0-9_]*
 TIPO_ID ::= ID  /* mismo patron que ID; el lexer lo emite si el nombre fue declarado con typedef */
 ENTERO_DEC ::= [0-9]+

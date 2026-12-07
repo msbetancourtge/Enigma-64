@@ -116,6 +116,37 @@ class EspecificadorTipo(NodoAST):
         return f"const {base}" if self.es_const else base
 
 
+@dataclass
+class TipoRef(NodoAST):
+    """
+    TipoRef ::= 'ref' ( TipoBase | TipoRef | ID )
+
+    Referencia o puntero administrado en el montículo (8 bytes en Enigma-64),
+    por ejemplo 'ref Nodo', 'ref struct Nodo' o 'ref int'.
+
+    :ivar tipo: tipo referenciado (EspecificadorTipo o TipoRef anidado).
+    :ivar es_const: True si lleva el calificador 'const'.
+    """
+
+    tipo: Union[EspecificadorTipo, "TipoRef"]
+    es_const: bool = False
+
+    @property
+    def es_primitivo(self) -> bool:
+        return False
+
+    @property
+    def es_compuesto(self) -> bool:
+        return False
+
+    def __str__(self) -> str:
+        base = f"ref {self.tipo}"
+        return f"const {base}" if self.es_const else base
+
+
+TipoDeclaracion = Union[EspecificadorTipo, TipoRef]
+
+
 # Una dimensión es una expresión o None (dimensión abierta '[]')
 Dimension = Optional["Expresion"]
 
@@ -147,7 +178,7 @@ class ProgramaAST(NodoAST):
 class CampoTDA(NodoAST):
     """CampoTDA ::= EspecificadorTipo ID Dimensiones ';'"""
 
-    tipo: EspecificadorTipo
+    tipo: TipoDeclaracion
     nombre: str
     dimensiones: List["Expresion"] = field(default_factory=list)
 
@@ -183,7 +214,7 @@ class DefinicionTDA(NodoAST):
 class DefinicionTypedef(NodoAST):
     """DefinicionTypedef ::= 'typedef' EspecificadorTipo ID Dimensiones ';'"""
 
-    tipo: EspecificadorTipo
+    tipo: TipoDeclaracion
     nombre: str
     dimensiones: List["Expresion"] = field(default_factory=list)
 
@@ -224,7 +255,7 @@ class Declarador(NodoAST):
 class DeclaracionVariable(NodoAST):
     """DeclaracionVariable ::= EspecificadorTipo Declarador ( ',' Declarador )* ';'"""
 
-    tipo: EspecificadorTipo
+    tipo: TipoDeclaracion
     declaradores: List[Declarador] = field(default_factory=list)
 
     @property
@@ -240,7 +271,7 @@ class Parametro(NodoAST):
     El nombre es opcional solo en prototipos: 'int f(int, float);'.
     """
 
-    tipo: EspecificadorTipo
+    tipo: TipoDeclaracion
     nombre: Optional[str] = None
     dimensiones: List[Dimension] = field(default_factory=list)
 
@@ -256,7 +287,7 @@ class DefinicionFuncion(NodoAST):
     La lista de parámetros '(void)' se normaliza a [] en el parser.
     """
 
-    tipo_retorno: EspecificadorTipo
+    tipo_retorno: TipoDeclaracion
     nombre: str
     parametros: List[Parametro] = field(default_factory=list)
     cuerpo: Optional["Bloque"] = None
@@ -396,6 +427,18 @@ class SentenciaContinue(NodoAST):
     """SentenciaContinue ::= 'continue' ';'"""
 
 
+@dataclass
+class SentenciaDelete(NodoAST):
+    """SentenciaDelete ::= 'delete' Expresion ';'   (libera memoria en el montículo)"""
+
+    expresion: "Expresion"
+
+
+@dataclass
+class SentenciaGC(NodoAST):
+    """SentenciaGC ::= 'gc' '(' ')' ';'   (invoca explícitamente al recolector de basura)"""
+
+
 # ---------------------------------------------------------------------------
 # 5. Expresiones
 # ---------------------------------------------------------------------------
@@ -430,7 +473,14 @@ class Sizeof(NodoAST):
     El analizador semántico lo reduce a una constante entera en bytes.
     """
 
-    objetivo: Union[EspecificadorTipo, "Expresion"]
+    objetivo: Union[TipoDeclaracion, "Expresion"]
+
+
+@dataclass
+class ExprNew(NodoAST):
+    """ExprUnaria ::= 'new' TipoNuevo   (reserva un bloque en el montículo y retorna ref T)"""
+
+    tipo: TipoDeclaracion
 
 
 @dataclass
@@ -532,6 +582,11 @@ class LiteralBooleano(NodoAST):
 
 
 @dataclass
+class ExprNull(NodoAST):
+    """ExprPrimaria ::= 'null'   (literal de referencia nula)"""
+
+
+@dataclass
 class CoercionTipo(NodoAST):
     """
     Conversión implícita insertada por el analizador semántico (nunca por el
@@ -548,7 +603,7 @@ class CoercionTipo(NodoAST):
 # ---------------------------------------------------------------------------
 
 Expresion = Union[
-    ExpresionBinaria, ExpresionUnaria, Sizeof, AccesoIndice, AccesoCampo,
+    ExpresionBinaria, ExpresionUnaria, Sizeof, ExprNew, ExprNull, AccesoIndice, AccesoCampo,
     LlamadaFuncion, Identificador, LiteralEntero, LiteralFlotante,
     LiteralCadena, LiteralCaracter, LiteralBooleano, CoercionTipo,
 ]
@@ -556,13 +611,13 @@ Inicializador = Union[Expresion, ListaInicializadores]
 Sentencia = Union[
     Bloque, SentenciaVacia, SentenciaExpresion, Asignacion, IncrementoDecremento,
     SentenciaIf, SentenciaSwitch, SentenciaWhile, SentenciaDoWhile, SentenciaFor,
-    SentenciaReturn, SentenciaBreak, SentenciaContinue,
+    SentenciaReturn, SentenciaBreak, SentenciaContinue, SentenciaDelete, SentenciaGC,
 ]
-ElementoBloque = Union[DeclaracionVariable, Sentencia]
+ElementoBloque = Union[DeclaracionVariable, DefinicionFuncion, Sentencia]
 DeclaracionExterna = Union[DefinicionTDA, DefinicionTypedef, DefinicionFuncion, DeclaracionVariable]
 
 NODOS_EXPRESION = (
-    ExpresionBinaria, ExpresionUnaria, Sizeof, AccesoIndice, AccesoCampo,
+    ExpresionBinaria, ExpresionUnaria, Sizeof, ExprNew, ExprNull, AccesoIndice, AccesoCampo,
     LlamadaFuncion, Identificador, LiteralEntero, LiteralFlotante,
     LiteralCadena, LiteralCaracter, LiteralBooleano, CoercionTipo,
 )
