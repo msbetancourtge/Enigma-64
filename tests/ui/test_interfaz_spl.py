@@ -78,7 +78,7 @@ def test_el_listado_del_ensamblador_cubre_todo_el_codigo_reubicable(ruta):
 
 def test_el_listado_muestra_los_campos_en_cero_que_resuelve_el_enlazador():
     r = _compilar(PROGRAMAS[1])   # Newton: usa la FPU y globales
-    programa, fpu = r.listados
+    programa, fpu = r.listados[:2]   # despues van los listados del runtime RTE
     assert fpu.nombre == "fpu"
     la = next(f for f in programa.filas if f.fuente.startswith("LA R3, DATOS"))
     assert len(la.crudo) == 12 and la.campos.count("Opcode") == 3

@@ -259,9 +259,19 @@ def compilar(
     listados: List[ListadoModulo] = []
     if ens is not None:
         from enigma64.fpu import CODIGO_FPU_ASM
+        from enigma64.runtime import CODIGO_RT_HEAP_ASM, codigo_rt_gc_asm
+        from spl.compilador.rt_errores import CODIGO_RT_ERRORES_ASM
 
-        fuentes = {"programa": ens.asm_usuario, "fpu": CODIGO_FPU_ASM}
-        listados = [_listado(m.nombre, fuentes[m.nombre], m) for m in ens.modulos]
+        fuentes = {
+            "programa": ens.asm_usuario,
+            "fpu": CODIGO_FPU_ASM,
+            # Runtime RTE enlazado detras del programa (Integrantes 4, 5 y 6)
+            "rt_heap": CODIGO_RT_HEAP_ASM,
+            "rt_gc": codigo_rt_gc_asm(),
+            "rt_errores": CODIGO_RT_ERRORES_ASM,
+        }
+        # Un modulo inyectado sin fuente conocida (p. ej. un sustituto de pruebas) no se lista
+        listados = [_listado(m.nombre, fuentes[m.nombre], m) for m in ens.modulos if m.nombre in fuentes]
 
     return ResultadoPipeline(
         fuente=fuente,

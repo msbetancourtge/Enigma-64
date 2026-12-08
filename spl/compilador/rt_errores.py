@@ -39,6 +39,7 @@ ERR_CHOQUE: int = 2
 ERR_NULL: int = 3
 ERR_DOUBLE_FREE: int = 4
 ERR_OOM: int = 5
+ERR_PTR_INVALIDO: int = 6   # RT_FREE: puntero fuera del montículo o en medio de un bloque (Integrante 5)
 
 MENSAJES_ERROR_RUNTIME: Dict[int, str] = {
     ERR_RECURSION: "recursion infinita",
@@ -46,8 +47,10 @@ MENSAJES_ERROR_RUNTIME: Dict[int, str] = {
     ERR_NULL: "puntero nulo",
     ERR_DOUBLE_FREE: "doble liberacion",
     ERR_OOM: "memoria agotada",
+    ERR_PTR_INVALIDO: "puntero invalido",
 }
 MENSAJE_ERROR_DESCONOCIDO: str = "error runtime"
+CODIGOS_ERROR_RUNTIME: Tuple[int, ...] = tuple(MENSAJES_ERROR_RUNTIME)
 
 SIMBOLO_HEAP: str = "HEAP"
 POLITICAS_HEAP: Dict[str, int] = {
@@ -167,13 +170,13 @@ def _construir_codigo_rt_errores_asm() -> str:
         "    LOAD R1, [SP + 8]",
     ])
 
-    for codigo in (ERR_RECURSION, ERR_CHOQUE, ERR_NULL, ERR_DOUBLE_FREE, ERR_OOM):
+    for codigo in CODIGOS_ERROR_RUNTIME:
         lineas.append(f"    ADDI R4, R0, {codigo}")
         lineas.append("    CMP R1, R4")
         lineas.append(f"    JZ RT_ERR_MSG_{codigo}")
     lineas.append("    JMP RT_ERR_MSG_DEF")
 
-    for codigo in (ERR_RECURSION, ERR_CHOQUE, ERR_NULL, ERR_DOUBLE_FREE, ERR_OOM):
+    for codigo in CODIGOS_ERROR_RUNTIME:
         msg = MENSAJES_ERROR_RUNTIME[codigo]
         lineas.append(f"RT_ERR_MSG_{codigo}:")
         lineas.extend(_emitir_cadena_mmio(msg + "\n"))

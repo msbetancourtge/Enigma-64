@@ -151,6 +151,22 @@ def _lineas_codigo(asm: str):
     return [l.split(";")[0].strip() for l in asm.splitlines() if l.split(";")[0].strip()]
 
 
+def _sin_verificacion_de_pila(codigo):
+    """
+    Quita de cada prólogo el trío ADD R1, SP, R0 · ADDI R2, R0, <línea> · CALL RT_CHECK_STACK.
+    Con el runtime de enigma64/runtime/ enlazado (Integrante 5) la verificación va activa en
+    todo programa; las pruebas de forma del marco miran el resto del prólogo.
+    """
+    salida = []
+    for linea in codigo:
+        if linea == f"CALL {RUTINA_CHECK_STACK}":
+            assert salida[-2:-1] == ["ADD R1, SP, R0"] and salida[-1].startswith("ADDI R2, R0, ")
+            del salida[-2:]
+            continue
+        salida.append(linea)
+    return salida
+
+
 # --------------------------------------------------------------------------------------
 # Pila 0xF0000000 y contrato del marco
 # --------------------------------------------------------------------------------------
@@ -168,7 +184,10 @@ class TestPilaYMarco:
         pila = [p.registros["SP"] for p in ej.traza[inicio:]]
         assert pila[0] == 0xF0000000                                  # SP inicial = STACK_END
         assert next(sp for sp in pila if sp != 0xF0000000) == 0xEFFFFFF8   # primer dato apilado
-        assert min(pila) == 0xEFFFFFE8 - 8                            # marco de main (ENTER 8)
+        # marco de main (ENTER 8); si el runtime está enlazado, RT_CHECK_STACK usa además
+        # 24 B por debajo del marco: su dirección de retorno y el respaldo de R3 y R4
+        extra = 24 if RUTINA_CHECK_STACK in comp.rutinas_runtime else 0
+        assert min(pila) == 0xEFFFFFE8 - 8 - extra
         assert ej.registros_finales["R6"] == 0xF0000000
 
     @pytest.mark.parametrize("modo", MODOS_ACCESO)
@@ -199,7 +218,7 @@ class TestPilaYMarco:
 class TestEnlacesDeAcceso:
     def setup_method(self):
         self.asm = _compilar(QUICKSORT_ANIDADO).asm_usuario
-        self.codigo = _lineas_codigo(self.asm)
+        self.codigo = _sin_verificacion_de_pila(_lineas_codigo(self.asm))
 
     def _antes_del_call(self, etiqueta: str, n: int):
         """Las n instrucciones previas a cada CALL etiqueta (las que preparan [BP+16])."""
@@ -342,7 +361,7 @@ class TestFigura711d:
 class TestModoDisplay:
     def setup_method(self):
         self.asm = _compilar(QUICKSORT_ANIDADO, "display").asm_usuario
-        self.codigo = _lineas_codigo(self.asm)
+        self.codigo = _sin_verificacion_de_pila(_lineas_codigo(self.asm))
 
     def test_display_en_la_zona_estatica_con_una_entrada_por_profundidad(self):
         assert ".bss DISPLAY, 32" in self.codigo     # profundidades 0..3
@@ -436,8 +455,12 @@ def _enlazar_y_correr(asm: str, fpu):
 
 
 class TestVerificacionDePila:
-    def test_por_omision_no_se_emite(self):
-        assert RUTINA_CHECK_STACK not in _compilar(FACTORIAL).asm_usuario
+    def test_por_omision_el_generador_no_la_emite(self):
+        # verificar_pila=False por omisión en el generador; CompiladorSPL la activa solo si
+        # enlaza un módulo que define RT_CHECK_STACK (prueba siguiente).
+        comp = _compilar(FACTORIAL)
+        asm, _ = generar_programa_completo(comp.ast, comp.resultado_semantico, comp.tablas_lexicas)
+        assert RUTINA_CHECK_STACK not in asm
 
     def test_activa_si_y_solo_si_el_compilador_enlaza_quien_la_define(self):
         # Salvaguarda para quien enlace el runtime en compilador.py (Integrante 4): mientras

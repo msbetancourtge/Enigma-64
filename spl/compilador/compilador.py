@@ -39,6 +39,7 @@ from spl.compilador.generador import (
 from spl.compilador.rt_errores import (
     TAMANO_HEAP_DEFECTO,
     runtime_disponible_define,
+    simbolo_exportado_por,
     validar_opciones_heap,
 )
 from spl.compilador.parser import CompiladorParser
@@ -349,9 +350,13 @@ class CompiladorSPL:
 
         # 4. Generador de Código SPL -> Ensamblador Enigma-64
         try:
-            verificar_pila = runtime_disponible_define(
-                RUTINA_CHECK_STACK, self.modulos_runtime_extra
-            )
+            # Se enlazan los módulos inyectados o, si no hay, los de enigma64/runtime/
+            # (ensamblar_programa_completo): RT_CHECK_STACK se emite si y solo si
+            # alguno de los que realmente se enlazan la define.
+            if self.modulos_runtime_extra:
+                verificar_pila = simbolo_exportado_por(self.modulos_runtime_extra, RUTINA_CHECK_STACK)
+            else:
+                verificar_pila = runtime_disponible_define(RUTINA_CHECK_STACK)
             asm_usuario, rutinas_fpu = generar_programa_completo(
                 ast,
                 sem,
@@ -546,8 +551,9 @@ class CompiladorSPL:
             )
             tam_fpu = len(comp.binario_usuario) - tam_usuario_vis
             if tam_fpu > 0:
+                etiqueta = "biblioteca FPU IEEE 754" if comp.rutinas_fpu else "rutinas del runtime"
                 volcado_ram += (
-                    f"\n; ... biblioteca FPU IEEE 754 en RAM desde 0x{fin_usuario:08X} "
+                    f"\n; ... {etiqueta} en RAM desde 0x{fin_usuario:08X} "
                     f"({tam_fpu} B, use --con-fpu para incluirla)"
                 )
 

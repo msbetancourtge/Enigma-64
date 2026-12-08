@@ -54,7 +54,9 @@ class TestCuatroEtapasEncadenadas:
         assert self.comp.tablas_lexicas.tabla_num.total >= 2   # 64 y 2 vienen del .pre
 
     def test_etapa_3_ensambla_el_asm_en_un_modulo_reubicable(self) -> None:
-        (programa,) = self.comp.ensamblado.modulos
+        programa, *runtime = self.comp.ensamblado.modulos
+        # Detras del programa van los modulos del runtime RTE (RT_CHECK_STACK en cada prologo)
+        assert [m.nombre for m in runtime] == ["rt_heap", "rt_gc", "rt_errores"]
         assert programa.nombre == "programa"
         mismo = ensamblar_modulo(self.comp.asm_usuario)
         assert programa.seccion(".text").contenido == mismo.seccion(".text").contenido

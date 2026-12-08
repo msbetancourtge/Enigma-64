@@ -73,7 +73,11 @@ class TestFachadaCompiladorSPL:
         assert ej.traza[0].pc == 0x00200000
         assert ej.traza[-1].instruccion == "HLT"
         assert "[Dir 0x00200000 (.text+0x0000" in ej.volcado_binario_ram
-        assert f"Base .text: 0x00200000 ({len(comp.binario_usuario)} B)" in ej.volcado_binario_ram
+        # El volcado muestra el tramo del programa; el runtime RTE enlazado detras se resume
+        tam_programa = CompiladorSPL._limite_codigo_usuario(comp) - comp.direccion_base
+        assert f"Base .text: 0x00200000 ({tam_programa} B)" in ej.volcado_binario_ram
+        if comp.rutinas_runtime:
+            assert "rutinas del runtime en RAM desde" in ej.volcado_binario_ram
         assert "ENTER 24" in ej.volcado_binario_ram
         assert ("resultado_global", "int", comp.direccion_datos, 21) in ej.globales_en_ram
 
@@ -87,9 +91,14 @@ class TestFachadaCompiladorSPL:
         compilador = CompiladorSPL()
         comp = compilador.compilar(fuente, incluir_fpu_en_binario=True)
         assert comp.ok, comp.errores
-        # El enlazador ubica .text del programa, .text de la FPU y DATOS, en ese orden
+        # El enlazador ubica .text del programa, .text de la FPU, el .text del runtime RTE
+        # (RT_CHECK_STACK en cada prologo) y despues las reservas: DATOS y RT_HEAP_ESTADO
         mapa = [(u.modulo, u.seccion) for u in comp.enlace.mapa]
-        assert mapa == [("programa", ".text"), ("fpu", ".text"), ("programa", ".bss")]
+        assert mapa == [
+            ("programa", ".text"), ("fpu", ".text"),
+            ("rt_heap", ".text"), ("rt_gc", ".text"), ("rt_errores", ".text"),
+            ("programa", ".bss"), ("rt_heap", ".bss"),
+        ]
         assert comp.enlace.simbolos["FMUL"] > comp.direccion_base
         assert comp.direccion_datos >= comp.direccion_base + len(comp.binario_usuario)
 
