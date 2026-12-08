@@ -27,6 +27,7 @@ from spl.compilador.ast_nodos import ProgramaAST
 from spl.compilador.generador import (
     DIRECCION_BASE_CODIGO,
     MODOS_ACCESO,
+    RUTINA_CHECK_STACK,
     ErrorGeneracion,
     REGISTROS_TRAZA,
     ResultadoEnsambladoPrograma,
@@ -34,6 +35,11 @@ from spl.compilador.generador import (
     ensamblar_programa_completo,
     generar_programa_completo,
     interpretar_valor,
+)
+from spl.compilador.rt_errores import (
+    TAMANO_HEAP_DEFECTO,
+    runtime_disponible_define,
+    validar_opciones_heap,
 )
 from spl.compilador.parser import CompiladorParser
 from spl.compilador.semantico import (
@@ -43,7 +49,7 @@ from spl.compilador.semantico import (
 )
 from spl.compilador.tablas import GestorTablasSimbolos
 from spl.enlazador.enlace import ResultadoEnlace
-from spl.enlazador.objeto import ErrorEnlazador
+from spl.enlazador.objeto import ErrorEnlazador, ModuloObjeto
 from spl.preprocesador.motor import (
     PreprocesadorError,
     ResultadoPreprocesamiento,
@@ -151,6 +157,15 @@ class ResultadoCompilacion:
         return self.ensamblado.rutinas_fpu if self.ensamblado is not None else ()
 
     @property
+    def rutinas_runtime(self) -> Tuple[str, ...]:
+        return self.ensamblado.rutinas_runtime if self.ensamblado is not None else ()
+
+    @property
+    def direccion_heap(self) -> Optional[int]:
+        """Dirección final del símbolo HEAP (.bss del montículo), si el programa usa heap."""
+        return self.ensamblado.direccion_heap if self.ensamblado is not None else None
+
+    @property
     def globales(self) -> List[SimboloVariable]:
         if self.resultado_semantico is None:
             return []
@@ -211,15 +226,22 @@ class CompiladorSPL:
         exigir_main: bool = True,
         usar_cabeceras_pre: bool = True,
         modo_acceso: str = "enlaces",
+        politica_heap: str = "first-fit",
+        tam_heap: int = TAMANO_HEAP_DEFECTO,
+        modulos_runtime_extra: Optional[Sequence[ModuloObjeto]] = None,
     ) -> None:
         if modo_acceso not in MODOS_ACCESO:
             raise ValueError(f"modo de acceso '{modo_acceso}' invalido: use {' o '.join(MODOS_ACCESO)}")
+        politica_ok, tam_ok = validar_opciones_heap(politica_heap, tam_heap)
         self.dirs_inclusion = list(dirs_inclusion) if dirs_inclusion is not None else None
         self.definiciones = dict(definiciones) if definiciones is not None else None
         self.direccion_base = direccion_base
         self.exigir_main = exigir_main
         self.usar_cabeceras_pre = usar_cabeceras_pre
         self.modo_acceso = modo_acceso   # variables de funciones contenedoras: 'enlaces' o 'display'
+        self.politica_heap = politica_ok
+        self.tam_heap = tam_ok
+        self.modulos_runtime_extra: Tuple[ModuloObjeto, ...] = tuple(modulos_runtime_extra or ())
 
     def compilar_texto(
         self,
@@ -327,13 +349,23 @@ class CompiladorSPL:
 
         # 4. Generador de Código SPL -> Ensamblador Enigma-64
         try:
+            verificar_pila = runtime_disponible_define(
+                RUTINA_CHECK_STACK, self.modulos_runtime_extra
+            )
             asm_usuario, rutinas_fpu = generar_programa_completo(
-                ast, sem, parser.tablas, modo_acceso=self.modo_acceso
+                ast,
+                sem,
+                parser.tablas,
+                modo_acceso=self.modo_acceso,
+                verificar_pila=verificar_pila,
+                politica_heap=self.politica_heap,
+                tam_heap=self.tam_heap,
             )
             ens = ensamblar_programa_completo(
                 asm_usuario,
                 rutinas_fpu,
                 direccion_base=self.direccion_base,
+                modulos_runtime_extra=self.modulos_runtime_extra,
             )
         except ErrorGeneracion as exc:
             res.errores.append(
@@ -420,8 +452,8 @@ class CompiladorSPL:
 
     @staticmethod
     def _fin_codigo_usuario_en_ensamblado(ens: ResultadoEnsambladoPrograma) -> int:
-        """Primera dirección posterior al código de usuario (donde empieza la FPU enlazada si aplica)."""
-        if not ens.rutinas_fpu:
+        """Primera dirección posterior al código de usuario (donde empiezan FPU o runtime si aplican)."""
+        if not ens.rutinas_fpu and not ens.rutinas_runtime:
             return ens.direccion_base + len(ens.binario_usuario)
         num_lineas_usr = len(ens.asm_usuario.splitlines())
         for pc, num_linea in sorted(ens.mapa_pc.items()):
@@ -431,7 +463,7 @@ class CompiladorSPL:
 
     @staticmethod
     def _limite_codigo_usuario(comp: ResultadoCompilacion) -> int:
-        """Primera dirección que ya pertenece a la FPU enlazada (o fin de código usuario)."""
+        """Primera dirección que ya pertenece a la FPU/runtime enlazados (o fin de código usuario)."""
         if comp.ensamblado is None:
             return comp.direccion_base
         return CompiladorSPL._fin_codigo_usuario_en_ensamblado(comp.ensamblado)
@@ -442,8 +474,8 @@ class CompiladorSPL:
         binario_e64: BinarioEnigma,
         incluir_fpu: bool = False,
     ) -> str:
-        if ens.rutinas_fpu and not incluir_fpu:
-            # Mostrar el tramo de usuario sin inundar con los 3 KB de la FPU salvo que se pida
+        if (ens.rutinas_fpu or ens.rutinas_runtime) and not incluir_fpu:
+            # Mostrar el tramo de usuario sin inundar con FPU/runtime salvo que se pida
             fin_usr = CompiladorSPL._fin_codigo_usuario_en_ensamblado(ens)
             tam_usr = fin_usr - ens.direccion_base
             texto = _formatear_imagen_binaria_bits(
@@ -456,8 +488,9 @@ class CompiladorSPL:
             )
             tam_fpu = len(ens.binario_usuario) - tam_usr
             if tam_fpu > 0:
+                etiqueta = "biblioteca FPU IEEE 754" if ens.rutinas_fpu else "rutinas del runtime"
                 texto += (
-                    f"\n; ... biblioteca FPU IEEE 754 desde 0x{fin_usr:08X} "
+                    f"\n; ... {etiqueta} desde 0x{fin_usr:08X} "
                     f"({tam_fpu} B, use --con-fpu para incluirla)"
                 )
             return texto

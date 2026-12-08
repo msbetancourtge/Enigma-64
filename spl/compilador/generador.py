@@ -62,6 +62,8 @@ from spl.compilador.ast_nodos import (
     DefinicionTypedef,
     ExpresionBinaria,
     ExpresionUnaria,
+    ExprNew,
+    ExprNull,
     Identificador,
     IncrementoDecremento,
     ListaInicializadores,
@@ -75,9 +77,11 @@ from spl.compilador.ast_nodos import (
     ProgramaAST,
     SentenciaBreak,
     SentenciaContinue,
+    SentenciaDelete,
     SentenciaDoWhile,
     SentenciaExpresion,
     SentenciaFor,
+    SentenciaGC,
     SentenciaIf,
     SentenciaReturn,
     SentenciaSwitch,
@@ -85,6 +89,24 @@ from spl.compilador.ast_nodos import (
     SentenciaWhile,
     Sizeof,
     VisitanteAST,
+)
+from spl.compilador.rt_errores import (
+    CODIGO_RT_ERRORES_ASM,
+    POLITICAS_HEAP,
+    RUTINA_ALLOC,
+    RUTINA_CHECK_NULL,
+    RUTINA_ERROR,
+    RUTINA_FREE,
+    RUTINA_GC_COLLECT,
+    RUTINA_HEAP_INIT,
+    SIMBOLO_HEAP,
+    TAMANO_HEAP_DEFECTO,
+    TAMANO_HEAP_MAX,
+    TAMANO_HEAP_MIN,
+    cargar_modulos_runtime_disponibles,
+    modulo_rt_errores,
+    simbolo_exportado_por,
+    validar_opciones_heap,
 )
 from spl.compilador.semantico import (
     MAPA_ASIGNACION_COMPUESTA,
@@ -321,6 +343,10 @@ def texto_expresion(nodo: NodoAST) -> str:
         return f"({texto_expresion(nodo.izquierda)} {nodo.operador} {texto_expresion(nodo.derecha)})"
     if isinstance(nodo, Sizeof):
         return "sizeof(...)"
+    if isinstance(nodo, ExprNew):
+        return f"new {nodo.tipo}"
+    if isinstance(nodo, ExprNull):
+        return "null"
     if isinstance(nodo, AccesoIndice):
         return f"{texto_expresion(nodo.base)}[{texto_expresion(nodo.indice)}]"
     if isinstance(nodo, AccesoCampo):
@@ -345,6 +371,9 @@ def _parsear_tipo_inferido(texto: Optional[str]) -> TipoResuelto:
             int(part) if part else None
             for part in re.findall(r"\[(\d*)\]", dims_str)
         )
+    if base_txt.startswith("ref "):
+        referido = _parsear_tipo_inferido(base_txt[len("ref ") :].strip())
+        return TipoResuelto(base="ref", dimensiones=dims, referido=referido)
     clase_tda: Optional[str] = None
     if base_txt.startswith("struct "):
         clase_tda = "struct"
@@ -353,6 +382,14 @@ def _parsear_tipo_inferido(texto: Optional[str]) -> TipoResuelto:
         clase_tda = "tda"
         base_txt = base_txt[len("tda ") :].strip()
     return TipoResuelto(base=base_txt, dimensiones=dims, clase_tda=clase_tda)
+
+
+def _programa_usa_heap(programa: ProgramaAST) -> bool:
+    """True si el AST usa operaciones de montículo dinámico (new, delete o gc())."""
+    for nodo in programa.recorrer():
+        if isinstance(nodo, (ExprNew, SentenciaDelete, SentenciaGC)):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -376,16 +413,26 @@ class GeneradorCodigoSPL(VisitanteAST):
         tabla_semantica: Optional[TablaSimbolosSemantica] = None,
         modo_acceso: str = "enlaces",
         verificar_pila: bool = False,
+        politica_heap: str = "first-fit",
+        tam_heap: int = TAMANO_HEAP_DEFECTO,
+        forzar_heap: bool = False,
     ) -> None:
         if modo_acceso not in MODOS_ACCESO:
             raise ValueError(f"modo de acceso '{modo_acceso}' invalido: use {' o '.join(MODOS_ACCESO)}")
+        politica_ok, tam_ok = validar_opciones_heap(politica_heap, tam_heap)
         self.tablas = tablas_lexicas
         self.emisor = emisor if emisor is not None else EmisorASM()
         self.tabla_semantica = tabla_semantica
         self.modo_acceso = modo_acceso
         # RT_CHECK_STACK en cada prólogo: lo activa quien enlace el runtime (rt_heap.asm)
         self.verificar_pila = verificar_pila
+        # Configuración del montículo dinámico (SPL v3 - Integrante 4)
+        self.politica_heap: str = politica_ok
+        self.tam_heap: int = tam_ok
+        self.forzar_heap: bool = forzar_heap
+        self.usa_heap: bool = forzar_heap
         self.rutinas_fpu_usadas: Set[str] = set()
+        self.rutinas_runtime_usadas: Set[str] = set()
         self._anidadas_pendientes: List[DefinicionFuncion] = []
 
         # Estado de la Parte 2 (funciones, marcos, bucles y literales de cadena)
@@ -655,10 +702,34 @@ class GeneradorCodigoSPL(VisitanteAST):
             return sim.tipo
 
         if isinstance(nodo, AccesoCampo):
-            t_base = self._emitir_direccion(nodo.base, "R5")
             desc_campo: Optional[DescriptorCampo] = (
                 nodo.simbolo if isinstance(nodo.simbolo, DescriptorCampo) else None
             )
+            if nodo.por_puntero:
+                # p->campo (SPL v3): evaluar puntero en montículo, verificar nulo y sumar offset
+                self.generar_expresion(nodo.base)
+                self._marcar_runtime(RUTINA_CHECK_NULL, RUTINA_ERROR)
+                self.emisor.instr("ADD R1, R5, R0", f"R1 = ptr ({texto_expresion(nodo.base)})")
+                self.cargar_constante("R2", nodo.linea, f"R2 = linea {nodo.linea} (chequeo puntero nulo)")
+                self.emisor.instr(f"CALL {RUTINA_CHECK_NULL}", "verificar ptr != null (preserva R1)")
+                if desc_campo is None:
+                    t_ptr = self._tipo_resuelto_de_nodo(nodo.base)
+                    t_tda = t_ptr.referido if t_ptr.es_ref else None
+                    if t_tda is not None and t_tda.es_tda:
+                        desc_tda = self._tipos_tda().get(t_tda.base)
+                        if desc_tda is not None:
+                            desc_campo = desc_tda.obtener_campo(nodo.campo)
+                if desc_campo is None:
+                    raise ErrorGeneracion(f"campo '->{nodo.campo}' sin descriptor semantico", nodo)
+                self._sumar_constante_a_reg(
+                    reg,
+                    "R1",
+                    desc_campo.offset,
+                    f"{reg} = ptr + {desc_campo.offset} (->{nodo.campo}, campo en monticulo)",
+                )
+                return desc_campo.tipo
+
+            t_base = self._emitir_direccion(nodo.base, "R5")
             if desc_campo is None and t_base.es_tda:
                 desc_tda = self._tipos_tda().get(t_base.base)
                 if desc_tda is not None:
@@ -708,6 +779,7 @@ class GeneradorCodigoSPL(VisitanteAST):
                 dimensiones=t_base.dimensiones[1:],
                 es_const=t_base.es_const,
                 clase_tda=t_base.clase_tda,
+                referido=t_base.referido,
             )
 
         raise ErrorGeneracion(f"expresion sin direccion en memoria: '{type(nodo).__name__}'", nodo)
@@ -905,6 +977,7 @@ class GeneradorCodigoSPL(VisitanteAST):
                         )
 
     def visitar_ProgramaAST(self, nodo: ProgramaAST) -> None:
+        self.usa_heap = self.forzar_heap or _programa_usa_heap(nodo)
         self.emisor.comentario("Programa SPL compilado por GeneradorCodigoSPL (Enigma-64)")
         self.emisor.comentario(
             f"Modulo reubicable: globales y cadenas en {SIMBOLO_DATOS} (.bss) | "
@@ -915,6 +988,9 @@ class GeneradorCodigoSPL(VisitanteAST):
             "SP", DIRECCION_PILA_INICIAL, f"SP = 0x{DIRECCION_PILA_INICIAL:08X} (tope de pila)"
         )
         self.emisor.instr("ADD BP, SP, R0", "BP = SP")
+
+        if self.usa_heap:
+            self._emitir_inicializacion_heap()
 
         for decl_var in nodo.variables_globales():
             for decl in decl_var.declaradores:
@@ -960,6 +1036,11 @@ class GeneradorCodigoSPL(VisitanteAST):
             self.emisor.instr(
                 f".bss {SIMBOLO_DISPLAY}, {TAMANO_PALABRA * (self._profundidad_maxima() + 1)}",
                 "display: DISPLAY[d] = BP del marco activo de profundidad d",
+            )
+        if self.usa_heap:
+            self.emisor.instr(
+                f".bss {SIMBOLO_HEAP}, {self.tam_heap}",
+                f"monticulo dinamico ({self.tam_heap} B, politica={self.politica_heap}, alineado a 8 B)",
             )
 
     def visitar_DefinicionTDA(self, nodo: DefinicionTDA) -> None:
@@ -1339,6 +1420,54 @@ class GeneradorCodigoSPL(VisitanteAST):
 
         self._cargar_direccion_datos("R5", off_cad, f"R5 = dir cadena @ {SIMBOLO_DATOS} + {off_cad}")
 
+    # ------------------------------------------------------------------
+    # 5.2b Memoria dinámica, punteros y runtime (SPL v3 - Integrante 4)
+    # ------------------------------------------------------------------
+
+    def _marcar_runtime(self, *rutinas: str) -> None:
+        for r in rutinas:
+            self.rutinas_runtime_usadas.add(r)
+
+    def _emitir_inicializacion_heap(self) -> None:
+        """Emite RT_HEAP_INIT(R1=HEAP, R2=tam_heap, R3=politica) en SPL_INICIO."""
+        self._marcar_runtime(RUTINA_HEAP_INIT, RUTINA_ERROR)
+        cod_politica = POLITICAS_HEAP[self.politica_heap]
+        self.emisor.instr(f"LA R1, {SIMBOLO_HEAP}", f"R1 = base del monticulo ({SIMBOLO_HEAP}, reubicable)")
+        self.cargar_constante("R2", self.tam_heap, f"R2 = tam_heap ({self.tam_heap} B)")
+        self.emisor.instr(
+            f"ADDI R3, R0, {cod_politica}",
+            f"R3 = politica heap ({cod_politica} = {self.politica_heap})",
+        )
+        self.emisor.instr(f"CALL {RUTINA_HEAP_INIT}", "inicializar administrador de memoria dinamica")
+
+    def visitar_ExprNull(self, nodo: ExprNull) -> None:
+        self.emisor.instr("ADDI R5, R0, 0", "R5 = null (0x0)")
+
+    def visitar_ExprNew(self, nodo: ExprNew) -> None:
+        tam = nodo.simbolo
+        if not isinstance(tam, int) or tam <= 0:
+            raise ErrorGeneracion("expresion 'new' sin tamano en bytes resuelto por el semantico", nodo)
+        self.usa_heap = True
+        self._marcar_runtime(RUTINA_ALLOC, RUTINA_HEAP_INIT, RUTINA_ERROR)
+        self.cargar_constante("R1", tam, f"R1 = sizeof({nodo.tipo}) = {tam} B")
+        self.cargar_constante("R2", nodo.linea, f"R2 = linea {nodo.linea} (new)")
+        self.emisor.instr(f"CALL {RUTINA_ALLOC}", f"R5 = new {nodo.tipo} ({tam} B en monticulo)")
+
+    def visitar_SentenciaDelete(self, nodo: SentenciaDelete) -> None:
+        self.usa_heap = True
+        self._marcar_runtime(RUTINA_FREE, RUTINA_HEAP_INIT, RUTINA_ERROR)
+        self.generar_expresion(nodo.expresion)
+        self.emisor.instr("ADD R1, R5, R0", f"R1 = ptr a liberar ({texto_expresion(nodo.expresion)})")
+        self.cargar_constante("R2", nodo.linea, f"R2 = linea {nodo.linea} (delete)")
+        self.emisor.instr(f"CALL {RUTINA_FREE}", "liberar bloque en monticulo (fusion / deteccion errores)")
+
+    def visitar_SentenciaGC(self, nodo: SentenciaGC) -> None:
+        self.usa_heap = True
+        self._marcar_runtime(RUTINA_GC_COLLECT, RUTINA_HEAP_INIT, RUTINA_ERROR)
+        self.emisor.instr("ADD R1, SP, R0", "R1 = SP actual (inicio escaneo conservador de pila)")
+        self.emisor.instr("ADD R2, BP, R0", "R2 = BP actual")
+        self.emisor.instr(f"CALL {RUTINA_GC_COLLECT}", f"gc() @L{nodo.linea}: marcar-y-barrer conservador")
+
     def visitar_generico(self, nodo: NodoAST) -> None:
         raise GeneracionPendiente(f"generacion de '{type(nodo).__name__}' aun no implementada", nodo)
 
@@ -1389,6 +1518,8 @@ class GeneradorCodigoSPL(VisitanteAST):
             return bits, f"float {nodo.lexema or nodo.valor} = 0x{bits:016X} IEEE 754 ({origen})"
         if isinstance(nodo, Sizeof) and isinstance(nodo.simbolo, int):
             return nodo.simbolo, f"sizeof = {nodo.simbolo} B (resuelto por el semantico)"
+        if isinstance(nodo, ExprNull):
+            return 0, "null"
         return None
 
     def cargar_constante(self, reg: str, valor: int, comentario: str = "") -> None:
@@ -1785,17 +1916,19 @@ def generar_programa_expresion(
 
 @dataclass
 class ResultadoEnsambladoPrograma:
-    """Programa SPL ensamblado como módulo reubicable y enlazado (usuario + FPU si la usa)."""
+    """Programa SPL ensamblado como módulo reubicable y enlazado (usuario + FPU + runtime)."""
 
     asm_usuario: str
     asm_completo: str
-    binario_usuario: bytes          # .text enlazado: código de usuario y, a continuación, la FPU
+    binario_usuario: bytes          # .text enlazado: código de usuario, FPU y runtime
     direccion_base: int
     direccion_datos: int            # dirección final del símbolo DATOS (globales y cadenas)
     mapa_pc: Dict[int, int]
     rutinas_fpu: Tuple[str, ...] = ()
     enlace: Optional[ResultadoEnlace] = None   # mapa, ESTAB, reubicaciones e imagen (BinarioEnigma)
     modulos: Tuple[ModuloObjeto, ...] = ()   # lo que entrego el ensamblador al enlazador
+    rutinas_runtime: Tuple[str, ...] = ()    # rutinas RTE usadas (RT_ALLOC, RT_CHECK_NULL, ...)
+    direccion_heap: Optional[int] = None     # dirección final del símbolo HEAP (si usa montículo)
 
 
 def generar_programa_completo(
@@ -1805,14 +1938,24 @@ def generar_programa_completo(
     tabla_semantica: Optional[TablaSimbolosSemantica] = None,
     modo_acceso: str = "enlaces",
     verificar_pila: bool = False,
+    politica_heap: str = "first-fit",
+    tam_heap: int = TAMANO_HEAP_DEFECTO,
+    forzar_heap: bool = False,
 ) -> Tuple[str, Tuple[str, ...]]:
     """
     Genera el código ensamblador completo para un ProgramaAST anotado.
     Devuelve (asm_usuario, rutinas_fpu_usadas_ordenadas).
     """
     tabla_sem = tabla_semantica or (resultado_semantico.tabla if resultado_semantico is not None else None)
-    gen = GeneradorCodigoSPL(tablas_lexicas=tablas_lexicas, tabla_semantica=tabla_sem,
-                             modo_acceso=modo_acceso, verificar_pila=verificar_pila)
+    gen = GeneradorCodigoSPL(
+        tablas_lexicas=tablas_lexicas,
+        tabla_semantica=tabla_sem,
+        modo_acceso=modo_acceso,
+        verificar_pila=verificar_pila,
+        politica_heap=politica_heap,
+        tam_heap=tam_heap,
+        forzar_heap=forzar_heap,
+    )
     asm = gen.generar_programa(programa, tabla_sem)
     return asm, tuple(sorted(gen.rutinas_fpu_usadas))
 
@@ -1821,27 +1964,78 @@ def ensamblar_programa_completo(
     asm_usuario: str,
     rutinas_fpu_usadas: Sequence[str] = (),
     direccion_base: int = DIRECCION_BASE_CODIGO,
+    rutinas_runtime_usadas: Sequence[str] = (),
+    modulos_runtime_extra: Sequence[ModuloObjeto] = (),
 ) -> ResultadoEnsambladoPrograma:
     """
-    Ensamblador -> módulo reubicable -> enlazador -> imagen absoluta en `direccion_base`.
+    Ensamblador -> módulos reubicables -> enlazador -> imagen absoluta en `direccion_base`.
 
-    El programa es un módulo (su .text y la zona .bss DATOS). Si usa rutinas de
-    punto flotante, la FPU entra como segundo módulo y el enlazador resuelve sus
-    CALL. La imagen queda así: .text del programa, .text de la FPU y DATOS.
+    El programa es el primer módulo (su .text y las zonas .bss DATOS, DISPLAY y HEAP).
+    Si usa FPU entra `modulo_fpu()`. Si usa rutinas del runtime (RT_HEAP_INIT, RT_ALLOC,
+    RT_FREE, RT_GC_COLLECT, RT_CHECK_NULL, RT_CHECK_STACK, RT_ERROR), se enlazan
+    automáticamente `modulo_rt_errores()` y los módulos disponibles en `enigma64/runtime/`
+    (o los inyectados en `modulos_runtime_extra`).
     """
     rutinas = tuple(sorted(set(rutinas_fpu_usadas)))
-    modulos = [ensamblar_modulo(asm_usuario, "programa")]
+    mod_programa = ensamblar_modulo(asm_usuario, "programa")
+    modulos: List[ModuloObjeto] = [mod_programa]
     asm_completo = asm_usuario
     if rutinas:
         from enigma64.fpu import CODIGO_FPU_ASM, modulo_fpu
 
         modulos.append(modulo_fpu())
         asm_completo = (
-            f"{asm_usuario.rstrip()}\n\n"
+            f"{asm_completo.rstrip()}\n\n"
             f"; ===== Modulo FPU IEEE 754 (enigma64/fpu/), enlazado a continuacion - "
             f"rutinas usadas: {', '.join(rutinas)} =====\n"
             f"{CODIGO_FPU_ASM}"
         )
+
+    # Detectar rutinas del runtime importadas por el programa o declaradas explícitamente
+    simbolos_rt_conocidos = {
+        RUTINA_HEAP_INIT,
+        RUTINA_ALLOC,
+        RUTINA_FREE,
+        RUTINA_GC_COLLECT,
+        RUTINA_CHECK_STACK,
+        RUTINA_CHECK_NULL,
+        RUTINA_ERROR,
+    }
+    importados_prog = {s.nombre for s in mod_programa.importaciones}
+    rutinas_rt = tuple(sorted((set(rutinas_runtime_usadas) | importados_prog) & simbolos_rt_conocidos))
+
+    extras = list(modulos_runtime_extra)
+    necesita_heap_o_gc = bool(
+        (set(rutinas_rt) & {RUTINA_HEAP_INIT, RUTINA_ALLOC, RUTINA_FREE, RUTINA_GC_COLLECT, RUTINA_CHECK_STACK})
+    )
+    if extras:
+        modulos.extend(extras)
+    elif necesita_heap_o_gc:
+        mods_rt, fuentes_rt = cargar_modulos_runtime_disponibles()
+        for mod_rt, (nom_rt, txt_rt) in zip(mods_rt, fuentes_rt):
+            modulos.append(mod_rt)
+            if txt_rt:
+                asm_completo = (
+                    f"{asm_completo.rstrip()}\n\n"
+                    f"; ===== Modulo Runtime {nom_rt} (enigma64/runtime/), enlazado a continuacion =====\n"
+                    f"{txt_rt}"
+                )
+
+    # Si el programa o algún módulo del runtime requiere RT_ERROR / RT_CHECK_NULL y nadie lo exporta aún
+    todos_importados = {s.nombre for m in modulos for s in m.importaciones} | set(rutinas_rt)
+    necesita_errores = bool(todos_importados & {RUTINA_ERROR, RUTINA_CHECK_NULL})
+    ya_exporta_errores = (
+        simbolo_exportado_por(modulos, RUTINA_ERROR)
+        and (RUTINA_CHECK_NULL not in todos_importados or simbolo_exportado_por(modulos, RUTINA_CHECK_NULL))
+    )
+    if necesita_errores and not ya_exporta_errores:
+        modulos.append(modulo_rt_errores())
+        asm_completo = (
+            f"{asm_completo.rstrip()}\n\n"
+            f"; ===== Modulo Runtime Errores (spl/compilador/rt_errores.py), enlazado a continuacion =====\n"
+            f"{CODIGO_RT_ERRORES_ASM}"
+        )
+
     enlace = EnlazadorEnigma(modulos).enlazar(direccion_base)
 
     fin_imagen = direccion_base + enlace.tamano_total
@@ -1864,6 +2058,8 @@ def ensamblar_programa_completo(
         rutinas_fpu=rutinas,
         enlace=enlace,
         modulos=tuple(modulos),
+        rutinas_runtime=rutinas_rt,
+        direccion_heap=enlace.simbolos.get(SIMBOLO_HEAP),
     )
 
 
@@ -2354,6 +2550,17 @@ __all__ = [
     "OFFSET_ENLACE_ACCESO",
     "RUTINA_CHECK_STACK",
     "SIMBOLO_DISPLAY",
+    "SIMBOLO_HEAP",
+    "POLITICAS_HEAP",
+    "TAMANO_HEAP_MIN",
+    "TAMANO_HEAP_MAX",
+    "TAMANO_HEAP_DEFECTO",
+    "RUTINA_HEAP_INIT",
+    "RUTINA_ALLOC",
+    "RUTINA_FREE",
+    "RUTINA_GC_COLLECT",
+    "RUTINA_CHECK_NULL",
+    "RUTINA_ERROR",
     "RUTINAS_FPU_ARITMETICAS",
     "RUTINA_FCMP",
     "RUTINA_INT_A_FLOAT",

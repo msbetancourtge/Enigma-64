@@ -4,6 +4,7 @@ Punto de entrada CLI del Compilador SPL de Enigma-64 (Noctua Systems).
 Uso Fase 2 (compilación completa, volcado binario 0/1 y ejecución paso a paso):
     python -m spl.compilador archivo.spl [-o salida.asm] [--emitir-pre] [--binario] [--ejecutar] [--paso-a-paso]
                                          [--modo-acceso {enlaces,display}]
+                                         [--politica-heap {first-fit,best-fit}] [--tam-heap N]
 
 Compatibilidad Fase 1 (solo análisis léxico y tablas de símbolos):
     python -m spl.compilador archivo.spl [--sin-tablas] [--solo-lex]
@@ -19,6 +20,13 @@ from typing import Optional, Sequence
 
 from spl.compilador.compilador import CompiladorSPL
 from spl.compilador.lexer import CompiladorLexer
+from spl.compilador.rt_errores import (
+    POLITICAS_HEAP,
+    SIMBOLO_HEAP,
+    TAMANO_HEAP_DEFECTO,
+    TAMANO_HEAP_MAX,
+    TAMANO_HEAP_MIN,
+)
 from spl.compilador.semantico import SIMBOLO_DATOS
 
 
@@ -79,6 +87,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Acceso a variables de funciones contenedoras: enlaces de acceso (por defecto) o display",
     )
     parser.add_argument(
+        "--politica-heap",
+        choices=list(POLITICAS_HEAP),
+        default="first-fit",
+        help="Política de asignación del montículo dinámico: first-fit (por defecto) o best-fit",
+    )
+    parser.add_argument(
+        "--tam-heap",
+        type=int,
+        default=TAMANO_HEAP_DEFECTO,
+        help=(
+            f"Tamaño del montículo dinámico en bytes ({TAMANO_HEAP_MIN}..{TAMANO_HEAP_MAX}, "
+            f"múltiplo de 8; por defecto {TAMANO_HEAP_DEFECTO})"
+        ),
+    )
+    parser.add_argument(
         "--solo-lex",
         action="store_true",
         help="Ejecuta únicamente el analizador léxico de la Fase 1",
@@ -134,6 +157,8 @@ def _quiere_compilacion_completa(args: argparse.Namespace) -> bool:
     return any([
         args.compilar,
         args.modo_acceso != "enlaces",
+        args.politica_heap != "first-fit",
+        args.tam_heap != TAMANO_HEAP_DEFECTO,
         args.salida is not None,
         args.emitir_pre,
         args.binario,
@@ -145,7 +170,15 @@ def _quiere_compilacion_completa(args: argparse.Namespace) -> bool:
 
 
 def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_salida) -> int:
-    compilador = CompiladorSPL(modo_acceso=args.modo_acceso)
+    try:
+        compilador = CompiladorSPL(
+            modo_acceso=args.modo_acceso,
+            politica_heap=args.politica_heap,
+            tam_heap=args.tam_heap,
+        )
+    except ValueError as exc:
+        err_salida.write(f"[COMPILADOR] {exc}\n")
+        return 1
     ruta_pre = None
     if args.emitir_pre and not args.entrada:
         ruta_pre = Path("stdin.pre")
@@ -183,9 +216,15 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
             salida.write("\n")
 
     fpu_info = ", ".join(comp.rutinas_fpu) or "ninguna"
+    extras_resumen = ""
+    if comp.direccion_heap is not None:
+        extras_resumen += f" | {SIMBOLO_HEAP} en 0x{comp.direccion_heap:08X} ({compilador.tam_heap} B, {compilador.politica_heap})"
+    if comp.rutinas_runtime:
+        extras_resumen += f" | runtime: {', '.join(comp.rutinas_runtime)}"
     salida.write(
         f"; retorno main: {comp.tipo_retorno} | codigo enlazado: {len(comp.binario_usuario)} B "
-        f"en 0x{comp.direccion_base:08X} | {SIMBOLO_DATOS} en 0x{comp.direccion_datos:08X} | FPU: {fpu_info}\n"
+        f"en 0x{comp.direccion_base:08X} | {SIMBOLO_DATOS} en 0x{comp.direccion_datos:08X} | FPU: {fpu_info}"
+        f"{extras_resumen}\n"
     )
     for g in comp.globales:
         salida.write(
