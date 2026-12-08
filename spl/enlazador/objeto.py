@@ -1,44 +1,27 @@
 """
-Analisis de Modulos Objeto Reubicables (.obj) - Enigma-64 (Noctua Systems).
+Modulos Objeto Reubicables - Enigma-64 (Noctua Systems).
 
 Primera mitad del modulo Enlazador-Cargador (region "Monitor + Enlazador-Cargador",
 0x00001000 - 0x000FFFFF, Tarea 9). El Cargador ubica en memoria programas ya
 resueltos; la especificacion deja al Enlazador la lectura de los modulos objeto
-que produce un ensamblado por separado. Este modulo se encarga de esa lectura:
+que produce un ensamblado por separado. Este modulo los modela y los valida:
 
-  1. Reconoce la cabecera del archivo y la tabla de encabezados de seccion
-     (.text, .data, .bss o secciones propias): tipo, permisos R/W/X,
-     alineacion, tamano y posicion del contenido dentro del archivo.
-  2. Extrae la tabla de exportaciones (simbolos GLOBAL definidos en el modulo)
-     y la tabla de importaciones (simbolos que debe definir otro modulo).
-  3. Interpreta las marcas de reubicacion: que bytes de que seccion se parchan
-     en memoria, con que formula y contra que simbolo.
-  4. Valida cada campo y rechaza con ObjetoInvalido cualquier indice,
+  1. Secciones (.text, .data, .bss o propias): tipo, permisos R/W/X,
+     alineacion y tamano.
+  2. Tabla de exportaciones (simbolos GLOBAL definidos en el modulo) y tabla de
+     importaciones (simbolos que debe definir otro modulo).
+  3. Marcas de reubicacion: que bytes de que seccion se parchan en memoria,
+     con que formula y contra que simbolo.
+  4. Validacion de cada campo: ObjetoInvalido rechaza cualquier indice,
      desplazamiento, tamano o nombre incoherente antes de que llegue a la RAM.
-  5. Lee el mismo modulo en formato de texto (.tobj): lexer.py lo tokeniza con
-     lex.py (PLY) y texto.py arma el ModuloObjeto; desde_archivo elige la
-     representacion por la extension.
-  6. Muestra el contenido bit a bit (formatear_binario_bits, ver binario.py)
+  5. Lectura del modulo en texto (.tobj): lexer.py lo tokeniza con lex.py (PLY)
+     y texto.py arma el ModuloObjeto.
+  6. Contenido bit a bit en texto plano (formatear_binario_bits, ver binario.py)
      con cada offset relativo al inicio de su seccion.
 
-El Enlazador-Cargador solo lee modulos objeto: los recibe ya escritos (.obj o
-.tobj) y entrega el ejecutable binario .e64; no escribe modulos objeto.
-
-Disposicion del archivo (Big-Endian, igual que la maquina y el formato .e64):
-
-    +-----------------------------------+ 0
-    | Cabecera                   52 B   |
-    +-----------------------------------+ off_secciones
-    | Encabezados de seccion     20 B c/u
-    +-----------------------------------+
-    | Contenido de secciones BITS       |  (.bss no ocupa bytes en el archivo)
-    +-----------------------------------+ off_simbolos
-    | Tabla de simbolos          12 B c/u
-    +-----------------------------------+ off_reubicaciones
-    | Marcas de reubicacion      16 B c/u
-    +-----------------------------------+ off_cadenas
-    | Tabla de cadenas (UTF-8 + NUL)    |
-    +-----------------------------------+
+Los modulos llegan en memoria (enigma64.ensamblador.ensamblar_modulo) o como
+texto .tobj. No hay formato binario de modulo objeto ni se escribe ningun archivo:
+el codigo binario se muestra en texto (0 y 1).
 
 Tipos de marca (S = direccion final del simbolo, A = sumando de la marca,
 P = direccion final del primer byte del campo parchado):
@@ -60,41 +43,15 @@ Autor: Integrante 3 Michael Stiven Betancourt Gelves - Enlazador-Cargador
 from __future__ import annotations
 
 import os
-import struct
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
-from enigma64.cargador import EXTENSION_OBJETO_TEXTO, MAGIC_OBJETO, ErrorCargador, FormatoInvalido
+from enigma64.cargador import EXTENSION_OBJETO_TEXTO, ErrorCargador, FormatoInvalido
 
 # ---------------------------------------------------------------------------
-# Constantes del formato .obj
+# Constantes de los modulos objeto
 # ---------------------------------------------------------------------------
 
-VERSION_OBJETO: int = 1
-MAQUINA_ENIGMA64: int = 0xE064
-
-# Cabecera: magia, version, maquina, banderas, seccion_entrada, offset_entrada,
-# nombre_modulo y las parejas (cantidad, offset) de cada tabla + tabla de cadenas.
-FORMATO_CABECERA_OBJ: str = ">4sHHHHIIIIIIIIII"
-TAM_CABECERA_OBJ: int = struct.calcsize(FORMATO_CABECERA_OBJ)  # 52 bytes
-
-# Encabezado de seccion: nombre, tipo, permisos, alineacion, tamano, offset
-FORMATO_SECCION: str = ">IHHIII"
-TAM_SECCION: int = struct.calcsize(FORMATO_SECCION)  # 20 bytes
-
-# Simbolo: nombre, seccion, ligadura, tipo, valor
-FORMATO_SIMBOLO: str = ">IHBBI"
-TAM_SIMBOLO: int = struct.calcsize(FORMATO_SIMBOLO)  # 12 bytes
-
-# Marca de reubicacion: seccion, tipo, reservado, offset, simbolo, sumando
-FORMATO_REUBICACION: str = ">HBBIIi"
-TAM_REUBICACION: int = struct.calcsize(FORMATO_REUBICACION)  # 16 bytes
-
-# Bandera de cabecera: el modulo declara el punto de entrada del programa
-FLAG_OBJ_ENTRADA: int = 0x0001
-_FLAGS_OBJ_CONOCIDOS: int = FLAG_OBJ_ENTRADA
-
-# Tipos de seccion
 SECCION_BITS: int = 1   # contenido presente en el archivo (.text, .data)
 SECCION_VACIA: int = 2  # solo reserva memoria inicializada en cero (.bss)
 
@@ -204,8 +161,6 @@ class SeccionObjeto:
     alineacion: int = 1
     tipo: int = SECCION_BITS
     tamano_reservado: int = 0
-    # Solo cuando la seccion proviene de un archivo analizado
-    offset_archivo: Optional[int] = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         self.contenido = bytes(self.contenido)
@@ -308,33 +263,13 @@ class MarcaReubicacion:
         return NOMBRE_REUBICACION.get(self.tipo, f"0x{self.tipo:02X}")
 
 
-@dataclass(frozen=True)
-class CabeceraObjeto:
-    """Campos de la cabecera tal como se leyeron del archivo."""
-
-    version: int
-    maquina: int
-    banderas: int
-    seccion_entrada: int
-    offset_entrada: int
-    num_secciones: int
-    off_secciones: int
-    num_simbolos: int
-    off_simbolos: int
-    num_reubicaciones: int
-    off_reubicaciones: int
-    tam_cadenas: int
-    off_cadenas: int
-    tamano_archivo: int
-
-
 @dataclass
 class ModuloObjeto:
     """
     Modulo objeto reubicable: secciones, simbolos y marcas de reubicacion.
 
     entrada = (indice de seccion, offset) cuando el modulo declara el punto de
-    entrada del programa. cabecera solo existe si el modulo se leyo de un archivo.
+    entrada del programa.
     """
 
     nombre: str
@@ -342,7 +277,6 @@ class ModuloObjeto:
     simbolos: List[SimboloObjeto] = field(default_factory=list)
     reubicaciones: List[MarcaReubicacion] = field(default_factory=list)
     entrada: Optional[Tuple[int, int]] = None
-    cabecera: Optional[CabeceraObjeto] = field(default=None, compare=False)
 
     # -- consultas ----------------------------------------------------------
 
@@ -547,142 +481,25 @@ class ModuloObjeto:
         return leer_objeto_texto(texto)
 
     @classmethod
-    def deserializar(cls, contenido: Union[bytes, bytearray]) -> ModuloObjeto:
-        """
-        Analiza un archivo .obj completo: cabecera, encabezados de seccion,
-        tabla de simbolos, marcas de reubicacion y tabla de cadenas.
-
-        :raises ObjetoInvalido: Si algun campo esta fuera de rango o es incoherente.
-        """
-        datos = bytes(contenido)
-        total = len(datos)
-        if total < TAM_CABECERA_OBJ:
-            raise ObjetoInvalido(
-                f"El archivo tiene {total} bytes y la cabecera .obj ocupa {TAM_CABECERA_OBJ}"
-            )
-
-        (
-            magia,
-            version,
-            maquina,
-            banderas,
-            seccion_entrada,
-            offset_entrada,
-            nombre_modulo,
-            num_secciones,
-            off_secciones,
-            num_simbolos,
-            off_simbolos,
-            num_reubicaciones,
-            off_reubicaciones,
-            tam_cadenas,
-            off_cadenas,
-        ) = struct.unpack_from(FORMATO_CABECERA_OBJ, datos, 0)
-
-        if magia != MAGIC_OBJETO:
-            raise ObjetoInvalido(
-                f"Firma magica invalida: esperada {MAGIC_OBJETO!r}, obtenida {magia!r}"
-            )
-        if version != VERSION_OBJETO:
-            raise ObjetoInvalido(
-                f"Version de formato no soportada: {version} (se admite {VERSION_OBJETO})"
-            )
-        if maquina != MAQUINA_ENIGMA64:
-            raise ObjetoInvalido(
-                f"El objeto es para la maquina 0x{maquina:04X}, no para Enigma-64 "
-                f"(0x{MAQUINA_ENIGMA64:04X})"
-            )
-        if banderas & ~_FLAGS_OBJ_CONOCIDOS:
-            raise ObjetoInvalido(f"Banderas de cabecera desconocidas: 0x{banderas:04X}")
-
-        _exigir_region("la tabla de encabezados de seccion", off_secciones,
-                       num_secciones * TAM_SECCION, total)
-        _exigir_region("la tabla de simbolos", off_simbolos, num_simbolos * TAM_SIMBOLO, total)
-        _exigir_region("la tabla de reubicacion", off_reubicaciones,
-                       num_reubicaciones * TAM_REUBICACION, total)
-        _exigir_region("la tabla de cadenas", off_cadenas, tam_cadenas, total)
-        cadenas = datos[off_cadenas : off_cadenas + tam_cadenas]
-
-        secciones: List[SeccionObjeto] = []
-        for indice in range(num_secciones):
-            nombre, tipo, permisos, alineacion, tamano, offset = struct.unpack_from(
-                FORMATO_SECCION, datos, off_secciones + indice * TAM_SECCION
-            )
-            nombre_seccion = _leer_cadena(cadenas, nombre, f"Seccion {indice}")
-            if tipo == SECCION_BITS:
-                _exigir_region(f"el contenido de la seccion '{nombre_seccion}'", offset,
-                               tamano, total)
-                secciones.append(SeccionObjeto(
-                    nombre_seccion, datos[offset : offset + tamano], permisos,
-                    alineacion, tipo, 0, offset,
-                ))
-            elif tipo == SECCION_VACIA:
-                if offset != 0:
-                    raise ObjetoInvalido(
-                        f"La seccion VACIA '{nombre_seccion}' no puede tener contenido "
-                        f"en el archivo (offset 0x{offset:X})"
-                    )
-                secciones.append(SeccionObjeto(
-                    nombre_seccion, b"", permisos, alineacion, tipo, tamano, None,
-                ))
-            else:
-                raise ObjetoInvalido(f"Seccion '{nombre_seccion}': tipo desconocido ({tipo})")
-
-        simbolos: List[SimboloObjeto] = []
-        for indice in range(num_simbolos):
-            nombre, seccion, ligadura, tipo, valor = struct.unpack_from(
-                FORMATO_SIMBOLO, datos, off_simbolos + indice * TAM_SIMBOLO
-            )
-            simbolos.append(SimboloObjeto(
-                _leer_cadena(cadenas, nombre, f"Simbolo {indice}"),
-                seccion, valor, ligadura, tipo,
-            ))
-
-        reubicaciones: List[MarcaReubicacion] = []
-        for indice in range(num_reubicaciones):
-            seccion, tipo, reservado, offset, simbolo, sumando = struct.unpack_from(
-                FORMATO_REUBICACION, datos, off_reubicaciones + indice * TAM_REUBICACION
-            )
-            if reservado != 0:
-                raise ObjetoInvalido(
-                    f"Marca de reubicacion {indice}: el byte reservado debe valer 0 "
-                    f"(vale {reservado})"
-                )
-            reubicaciones.append(MarcaReubicacion(seccion, offset, tipo, simbolo, sumando))
-
-        modulo = cls(
-            nombre=_leer_cadena(cadenas, nombre_modulo, "Nombre del modulo"),
-            secciones=secciones,
-            simbolos=simbolos,
-            reubicaciones=reubicaciones,
-            entrada=(
-                (seccion_entrada, offset_entrada) if banderas & FLAG_OBJ_ENTRADA else None
-            ),
-            cabecera=CabeceraObjeto(
-                version, maquina, banderas, seccion_entrada, offset_entrada,
-                num_secciones, off_secciones, num_simbolos, off_simbolos,
-                num_reubicaciones, off_reubicaciones, tam_cadenas, off_cadenas, total,
-            ),
-        )
-        modulo.validar()
-        return modulo
-
-    @classmethod
     def desde_archivo(cls, ruta: Union[str, os.PathLike]) -> ModuloObjeto:
         """
-        Analiza un modulo del disco: un .tobj como texto y cualquier otro archivo
-        como .obj binario. Si el modulo no trae nombre se usa el del archivo.
+        Analiza un modulo objeto en texto (.tobj) del disco. Si el modulo no trae
+        nombre se usa el del archivo.
+
+        :raises ObjetoInvalido: Si el archivo no es .tobj (no hay formato binario).
         """
+        if not os.fspath(ruta).lower().endswith(EXTENSION_OBJETO_TEXTO):
+            raise ObjetoInvalido(
+                f"'{os.fspath(ruta)}': el enlazador lee modulos en texto ({EXTENSION_OBJETO_TEXTO}) "
+                f"o en memoria; no hay formato binario de modulo objeto"
+            )
         with open(ruta, "rb") as f:
             contenido = f.read()
-        if os.fspath(ruta).lower().endswith(EXTENSION_OBJETO_TEXTO):
-            try:
-                texto = contenido.decode("utf-8")
-            except UnicodeDecodeError:
-                raise ObjetoInvalido(f"'{os.fspath(ruta)}' no es texto UTF-8 valido") from None
-            modulo = cls.desde_texto(texto)
-        else:
-            modulo = cls.deserializar(contenido)
+        try:
+            texto = contenido.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ObjetoInvalido(f"'{os.fspath(ruta)}' no es texto UTF-8 valido") from None
+        modulo = cls.desde_texto(texto)
         if not modulo.nombre:
             modulo.nombre = os.path.splitext(os.path.basename(os.fspath(ruta)))[0]
         return modulo
@@ -699,12 +516,6 @@ class ModuloObjeto:
     def informe(self) -> str:
         """Volcado legible del analisis (al estilo de objdump -h -t -r)."""
         lineas = [f"Modulo objeto '{self.nombre}'"]
-        if self.cabecera is not None:
-            c = self.cabecera
-            lineas.append(
-                f"  Formato EOBJ v{c.version}, maquina 0x{c.maquina:04X} (Enigma-64), "
-                f"{c.tamano_archivo} bytes"
-            )
         lineas.append(
             f"  Secciones: {len(self.secciones)}  Simbolos: {len(self.simbolos)}  "
             f"Marcas de reubicacion: {len(self.reubicaciones)}"
@@ -717,14 +528,13 @@ class ModuloObjeto:
                 f"  Punto de entrada: {self.secciones[indice].nombre}+0x{offset:04X}"
             )
 
-        lineas += ["", "Encabezados de seccion (Offset: inicio del contenido relativo al inicio del archivo .obj)"]
+        lineas += ["", "Secciones"]
         lineas += _formatear_tabla(
-            ("Idx", "Nombre", "Tipo", "Clase", "Perm", "Alin", "Tamano", "Offset"),
+            ("Idx", "Nombre", "Tipo", "Clase", "Perm", "Alin", "Tamano"),
             [
                 (
                     str(i), s.nombre, NOMBRE_TIPO_SECCION[s.tipo], NOMBRE_CLASE[s.clase],
                     texto_permisos(s.permisos), str(s.alineacion), str(s.tamano),
-                    "-" if s.offset_archivo is None else f"0x{s.offset_archivo:04X}",
                 )
                 for i, s in enumerate(self.secciones)
             ],
@@ -794,20 +604,18 @@ class ModuloObjeto:
         return formatear_modulo_bits(self)
 
 
-FuenteObjeto = Union[ModuloObjeto, bytes, bytearray, str, os.PathLike]
+FuenteObjeto = Union[ModuloObjeto, str, os.PathLike]
 
 
 def analizar_objeto(fuente: FuenteObjeto) -> ModuloObjeto:
     """
-    Punto de entrada del analisis: acepta un ModuloObjeto ya construido, los
-    bytes de un .obj o la ruta del archivo (.obj binario o .tobj en texto), y
-    devuelve el modulo validado.
+    Punto de entrada del analisis: acepta un ModuloObjeto ya construido (por
+    ejemplo, el que entrega el ensamblador) o la ruta de un .tobj, y devuelve el
+    modulo validado.
     """
     if isinstance(fuente, ModuloObjeto):
         fuente.validar()
         return fuente
-    if isinstance(fuente, (bytes, bytearray)):
-        return ModuloObjeto.deserializar(fuente)
     return ModuloObjeto.desde_archivo(fuente)
 
 
@@ -821,30 +629,6 @@ def _exigir_nombre(nombre: str, contexto: str, permitir_vacio: bool = False) -> 
         raise ObjetoInvalido(f"{contexto}: el nombre esta vacio")
     if "\x00" in nombre:
         raise ObjetoInvalido(f"{contexto}: el nombre {nombre!r} contiene un byte NUL")
-
-
-def _exigir_region(descripcion: str, offset: int, tamano: int, total: int) -> None:
-    """descripcion lleva su articulo ('la tabla ...', 'el contenido ...')."""
-    if offset + tamano > total:
-        raise ObjetoInvalido(
-            f"{descripcion[:1].upper()}{descripcion[1:]} (offset 0x{offset:X}, {tamano} bytes) "
-            f"excede el archivo de {total} bytes"
-        )
-
-
-def _leer_cadena(cadenas: bytes, offset: int, contexto: str) -> str:
-    if offset >= len(cadenas):
-        raise ObjetoInvalido(
-            f"{contexto}: el nombre apunta fuera de la tabla de cadenas "
-            f"(offset {offset}, tamano {len(cadenas)})"
-        )
-    fin = cadenas.find(b"\x00", offset)
-    if fin < 0:
-        raise ObjetoInvalido(f"{contexto}: nombre sin terminador NUL en la tabla de cadenas")
-    try:
-        return cadenas[offset:fin].decode("utf-8")
-    except UnicodeDecodeError:
-        raise ObjetoInvalido(f"{contexto}: el nombre no es UTF-8 valido") from None
 
 
 def _origen(simbolo: SimboloObjeto) -> str:

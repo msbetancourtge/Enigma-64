@@ -219,7 +219,7 @@ class TestCLIOrquestadorYCompilacionCruzada:
             salida = buf.getvalue()
             assert code == 0
             assert "EXTRA_FLAG" in salida
-            assert "Módulos .obj enlazados   : 2 (principal, libmat)" in salida
+            assert "Módulos objeto enlazados: 2 (principal, libmat)" in salida
 
     def test_verificacion_modulo_c_y_makefiles_existen(self) -> None:
         ok, mensaje = verificar_modulo_c_tablas()

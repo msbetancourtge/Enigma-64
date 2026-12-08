@@ -1,10 +1,10 @@
 """
-Permite arrancar la interfaz completa con:
+Permite arrancar la interfaz con:
 
     python -m enigma64.ui
 """
 
-from .shell.ventana import main
+from .ventana import main
 
 if __name__ == "__main__":
     main()

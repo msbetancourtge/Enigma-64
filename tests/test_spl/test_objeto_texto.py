@@ -8,8 +8,9 @@ Verifica:
   3. Errores lexicos con linea y columna, y recuperacion tras cada uno.
   4. Lectura: los .tobj de ejemplo equivalen a los modulos armados en memoria.
   5. Errores de estructura y de nombres no declarados, todos en una ejecucion.
-  6. Texto y binario describen el mismo modulo (el enlazador solo lee: no hay
-     escritor de .tobj ni de .obj; los .obj de prueba los arma objetos_prueba).
+  6. El texto describe el mismo modulo que se arma en memoria (el enlazador no
+     escribe archivos ni tiene formato binario; los .tobj de prueba los arma
+     objetos_prueba).
   7. Integracion con el enlazador, el cargador, la linea de comandos y el SPL.
   8. Cifras del escenario complementario 6 del informe del Taller 01.
 
@@ -77,7 +78,7 @@ from spl.enlazador.texto import (
 from enigma64.ensamblador import ensamblar
 from enigma64.fpu import CODIGO_FPU_ASM
 
-from .objetos_prueba import empaquetar_obj, guardar_obj
+from .objetos_prueba import texto_tobj
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -426,9 +427,6 @@ class TestLecturaDelTexto(unittest.TestCase):
     def test_ejemplos_equivalen_a_los_modulos_en_memoria(self) -> None:
         self.assertEqual(construir_modulo_principal(), _principal_en_memoria())
         self.assertEqual(construir_modulo_libmat(), _libmat_en_memoria())
-        self.assertEqual(empaquetar_obj(construir_modulo_principal()),
-                         empaquetar_obj(_principal_en_memoria()))
-        self.assertEqual(empaquetar_obj(construir_modulo_libmat()), empaquetar_obj(_libmat_en_memoria()))
 
     def test_bytes_de_los_ejemplos(self) -> None:
         principal = construir_modulo_principal()
@@ -586,12 +584,12 @@ class TestErroresDeEstructura(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 6. Texto y binario describen el mismo modulo
+# 6. Texto y memoria describen el mismo modulo
 # ---------------------------------------------------------------------------
 
 
-class TestTextoYBinario(unittest.TestCase):
-    """El .tobj y el .obj de un modulo se leen como el mismo ModuloObjeto."""
+class TestTextoYMemoria(unittest.TestCase):
+    """El .tobj de un modulo se lee como el mismo ModuloObjeto que se arma en memoria."""
 
     def _modulos(self):
         fpu = ensamblar(CODIGO_FPU_ASM, direccion_base=0)
@@ -604,23 +602,21 @@ class TestTextoYBinario(unittest.TestCase):
                          [SimboloObjeto.exportado("inicio", 0, 0, SIMBOLO_FUNCION)]),
         ]
 
-    def test_el_binario_se_lee_como_el_modulo_que_describe(self) -> None:
-        for modulo in self._modulos():
+    def test_escritor_de_prueba_ida_y_vuelta(self) -> None:
+        # El escritor de prueba no entrecomilla nombres: el modulo variado queda fuera
+        for modulo in [m for m in self._modulos() if m.nombre != "mod variado"]:
             with self.subTest(modulo=modulo.nombre):
-                self.assertEqual(ModuloObjeto.deserializar(empaquetar_obj(modulo)), modulo)
+                self.assertEqual(leer_objeto_texto(texto_tobj(modulo)), modulo)
 
-    def test_texto_y_binario_dan_el_mismo_modulo(self) -> None:
-        textos = {
-            "principal": open(RUTA_PRINCIPAL, encoding="utf-8").read(),
-            "libmat": open(RUTA_LIBMAT, encoding="utf-8").read(),
-            "duplicador": TOBJ_DUPLICADOR,
-            "mod variado": TOBJ_VARIADO,
-        }
-        for modulo in self._modulos()[:4]:
-            with self.subTest(modulo=modulo.nombre):
-                desde_texto = leer_objeto_texto(textos[modulo.nombre])
-                desde_binario = ModuloObjeto.deserializar(empaquetar_obj(modulo))
-                self.assertEqual(desde_texto, desde_binario)
+    def test_texto_y_memoria_dan_el_mismo_modulo(self) -> None:
+        pares = [
+            (open(RUTA_PRINCIPAL, encoding="utf-8").read(), _principal_en_memoria()),
+            (open(RUTA_LIBMAT, encoding="utf-8").read(), _libmat_en_memoria()),
+            (TOBJ_VARIADO, _modulo_variado()),
+        ]
+        for texto, en_memoria in pares:
+            with self.subTest(modulo=en_memoria.nombre):
+                self.assertEqual(leer_objeto_texto(texto), en_memoria)
 
     def test_nombres_entre_comillas_escapes_y_sumandos_con_signo(self) -> None:
         modulo = leer_objeto_texto(TOBJ_VARIADO)
@@ -653,7 +649,7 @@ def _leer64(ram: RAMMemory, direccion: int) -> int:
 
 
 class TestIntegracion(unittest.TestCase):
-    """El .tobj entra por los mismos caminos que el .obj binario."""
+    """El .tobj entra por el enlazador, el cargador, la linea de comandos y el SPL."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -668,11 +664,9 @@ class TestIntegracion(unittest.TestCase):
             f.write(contenido)
         return ruta
 
-    def test_enlace_mixto_de_texto_y_binario(self) -> None:
-        libmat_obj = os.path.join(self.dir, "libmat.obj")
-        guardar_obj(construir_modulo_libmat(), libmat_obj)
+    def test_enlace_mixto_de_texto_y_memoria(self) -> None:
         ram, banco = RAMMemory(), BancoRegistros()
-        meta = EnlazadorEnigma([RUTA_PRINCIPAL, libmat_obj]).enlazar_y_cargar(
+        meta = EnlazadorEnigma([RUTA_PRINCIPAL, _libmat_en_memoria()]).enlazar_y_cargar(
             CargadorEnigma(ram=ram, banco=banco), 0x00300000
         )
         cpu = CPU(ram=ram, banco=banco)
@@ -708,8 +702,7 @@ class TestIntegracion(unittest.TestCase):
         return codigo, salida.getvalue(), errores.getvalue()
 
     def test_cli_tokens_y_enlace(self) -> None:
-        e64 = os.path.join(self.dir, "demo.e64")
-        codigo, salida, _ = self._cli(RUTA_PRINCIPAL, RUTA_LIBMAT, "--tokens", "-o", e64)
+        codigo, salida, _ = self._cli(RUTA_PRINCIPAL, RUTA_LIBMAT, "--tokens", "--mapa")
         self.assertEqual(codigo, 0)
         self.assertIn("<8, ENCABEZADO, [MODULO]>", salida)
         self.assertIn("<11, PERMISOS, R-X>", salida)
@@ -717,14 +710,8 @@ class TestIntegracion(unittest.TestCase):
         self.assertRegex(salida, r"BYTE\s+89\n")
         self.assertRegex(salida, r"Errores lexicos\s+0\n")
         self.assertIn("Tabla de importaciones (2)", salida)
-        self.assertTrue(os.path.getsize(e64) > 0)
-
-    def test_cli_tokens_ignora_los_obj_binarios(self) -> None:
-        libmat_obj = os.path.join(self.dir, "libmat.obj")
-        guardar_obj(construir_modulo_libmat(), libmat_obj)
-        codigo, salida, _ = self._cli(libmat_obj, "--tokens")
-        self.assertEqual(codigo, 0)
-        self.assertNotIn("Tokens de", salida)
+        self.assertIn("Mapa de enlace: base 0x00200000", salida)
+        self.assertEqual(os.listdir(self.dir), [])
 
     def test_cli_errores_devuelven_codigo_1(self) -> None:
         ruta = self._ruta("malo.tobj", "[MODULO] m\n[SECCION] .t BITS R-X ALIN 1 { 1 }\n")
@@ -741,7 +728,7 @@ class TestIntegracion(unittest.TestCase):
         with contextlib.redirect_stdout(salida):
             codigo = cli_spl(["--obj", RUTA_PRINCIPAL, RUTA_LIBMAT, "--sin-tablas"])
         self.assertEqual(codigo, 0)
-        self.assertIn("Módulos .obj enlazados   : 2 (principal, libmat)", salida.getvalue())
+        self.assertIn("Módulos objeto enlazados: 2 (principal, libmat)", salida.getvalue())
         self.assertIn("Registro retorno R5 (RV) : 42", salida.getvalue())
 
     def test_el_emulador_no_depende_de_ply(self) -> None:

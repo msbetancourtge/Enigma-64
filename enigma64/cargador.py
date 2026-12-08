@@ -9,7 +9,7 @@ Implementa las responsabilidades del Integrante 4 (Tarea 10):
      prevencion de colisiones con vectores/pila e inicializacion de registros.
   4. Emulacion de la subrutina de firmware del cargador residente en 0x00001000 (Tarea 9).
   5. Base desacoplada y extensible para el enlazador: cargar_archivo reconoce los modulos
-     objeto reubicables (.obj binario o .tobj en texto) y los entrega a spl.enlazador
+     objeto reubicables en texto (.tobj) y los entrega a spl.enlazador
      antes de cargarlos.
 
 Autor: Integrante 4 - Cargador & Manipulador de Bits
@@ -68,9 +68,7 @@ MAX_PHYSICAL_ADDR: int = 0xFFFFFFFF
 # Cabecera magica para ejecutables estructurados Enigma-64 (Big-Endian)
 MAGIC_ENIGMA: bytes = b"ENIG"  # 0x454E4947
 
-# Cabecera magica de los modulos objeto reubicables (.obj) que analiza el enlazador
-MAGIC_OBJETO: bytes = b"EOBJ"  # 0x454F424A
-# Extension de esos mismos modulos en formato de texto (los analiza el lexer de lex.py)
+# Extension de los modulos objeto reubicables en texto (los analiza el lexer de lex.py)
 EXTENSION_OBJETO_TEXTO: str = ".tobj"
 
 # Formato struct de cabecera Enigma-64 (32 bytes, Big-Endian):
@@ -1027,7 +1025,7 @@ class CargadorEnigma:
         Lee un archivo desde el host y lo carga en la memoria RAM.
         Detecta automaticamente:
           - Formato estructurado .e64 (cabecera 'ENIG').
-          - Modulo objeto reubicable .obj (cabecera 'EOBJ') o .tobj (texto): se enlaza
+          - Modulo objeto reubicable en texto (.tobj): se enlaza
             solo en la direccion destino y luego se carga. Si importa simbolos de otros
             modulos se rechaza con SimboloNoDefinido; para varios modulos usar
             EnlazadorEnigma.
@@ -1040,9 +1038,7 @@ class CargadorEnigma:
         with open(ruta_archivo, "rb") as f:
             contenido = f.read()
 
-        if (len(contenido) >= 4 and contenido[:4] == MAGIC_OBJETO) or ruta_archivo.lower().endswith(
-            EXTENSION_OBJETO_TEXTO
-        ):
+        if ruta_archivo.lower().endswith(EXTENSION_OBJETO_TEXTO):
             # Importacion diferida: el enlazador (spl) depende de este modulo.
             from spl.enlazador import EnlazadorEnigma
 

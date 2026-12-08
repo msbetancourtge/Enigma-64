@@ -13,7 +13,7 @@ Mejoras 2 y 3 de la retroalimentacion del Taller 01 (Taller 02):
   * Toda direccion dice respecto de que base se mide:
       - modulo objeto (.obj / .tobj): offset relativo al inicio de su seccion
         (.text+0x0018, .data+0x0010, .bss+0x0000);
-      - imagen enlazada (.e64): direccion absoluta y su offset relativo a la
+      - imagen enlazada (en memoria): direccion absoluta y su offset relativo a la
         base real de la seccion donde quedo ([Dir 0x00200018 (.text+0x0018) | 4 B]);
       - saltos REL16: desplazamiento relativo al PC de la instruccion siguiente
         (inicio + 3, que es P + 2 con P = primer byte del campo).
@@ -265,7 +265,7 @@ def formatear_modulo_bits(modulo: ModuloObjeto) -> str:
             if seccion.tamano:
                 lineas.append(
                     f"  [{seccion.nombre}+0x0000 | {seccion.tamano} B] {_resumen_ceros(seccion.tamano)} -> "
-                    f"reserva sin bytes en el archivo: el enlazador la llena con ceros "
+                    f"reserva sin contenido: el enlazador la llena con ceros "
                     f"({seccion.nombre}+0x0000 a {seccion.nombre}+0x{seccion.tamano - 1:04X})"
                 )
             else:
@@ -315,7 +315,7 @@ def formatear_modulo_bits(modulo: ModuloObjeto) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3. Imagen enlazada (.e64): direccion absoluta + offset relativo a su seccion
+# 3. Imagen enlazada (en memoria): direccion absoluta + offset relativo a su seccion
 # ---------------------------------------------------------------------------
 
 

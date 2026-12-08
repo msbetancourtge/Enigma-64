@@ -92,6 +92,7 @@ from spl.compilador.semantico import (
 )
 from spl.compilador.tablas import GestorTablasSimbolos
 from spl.enlazador.enlace import EnlazadorEnigma, ResultadoEnlace
+from spl.enlazador.objeto import ModuloObjeto
 
 # ---------------------------------------------------------------------------
 # 1. Constantes de la arquitectura y del ABI
@@ -1701,6 +1702,7 @@ class ResultadoEnsambladoPrograma:
     mapa_pc: Dict[int, int]
     rutinas_fpu: Tuple[str, ...] = ()
     enlace: Optional[ResultadoEnlace] = None   # mapa, ESTAB, reubicaciones e imagen (BinarioEnigma)
+    modulos: Tuple[ModuloObjeto, ...] = ()   # lo que entrego el ensamblador al enlazador
 
 
 def generar_programa_completo(
@@ -1765,6 +1767,7 @@ def ensamblar_programa_completo(
         mapa_pc=mapa_pc_a_linea(asm_completo, direccion_base),
         rutinas_fpu=rutinas,
         enlace=enlace,
+        modulos=tuple(modulos),
     )
 
 

@@ -3,8 +3,8 @@ Lectura del modulo objeto en texto (.tobj) - Enigma-64 (Noctua Systems).
 
 leer_objeto_texto recorre los tokens de ObjetoLexer (lexer.py) linea por linea,
 como el motor del preprocesador recorre los de su lexer, y arma el mismo
-ModuloObjeto que produce la lectura de un .obj binario. El enlazador solo lee
-modulos objeto: no hay escritura de .tobj (ni de .obj).
+ModuloObjeto que entrega el ensamblador en memoria. El enlazador solo lee
+modulos objeto: no escribe archivos.
 
 Gramatica de cada linea (los nombres de seccion y de simbolo se resuelven al
 final, asi el orden de los bloques es libre):
@@ -21,7 +21,7 @@ final, asi el orden de los bloques es libre):
 
 Los errores lexicos y los de estructura se acumulan con su linea y columna y se
 informan juntos en un solo ObjetoInvalido; la coherencia del modulo resultante
-la comprueba ModuloObjeto.validar, igual que para un .obj binario.
+la comprueba ModuloObjeto.validar, igual que para un modulo del ensamblador.
 
 Autor: Integrante 3 Michael Stiven Betancourt Gelves - Enlazador-Cargador
 """

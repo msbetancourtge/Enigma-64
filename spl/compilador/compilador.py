@@ -106,8 +106,7 @@ class ResultadoCompilacion:
     asm_usuario: str = ""
     asm_completo: str = ""
     ensamblado: Optional[ResultadoEnsambladoPrograma] = None
-    binario_e64: Optional[BinarioEnigma] = None
-    bytes_e64: Optional[bytes] = None
+    binario_e64: Optional[BinarioEnigma] = None   # imagen enlazada en memoria (no se serializa)
     volcado_binario: str = ""
     errores: List[ErrorCompilacion] = field(default_factory=list)
 
@@ -226,10 +225,9 @@ class CompiladorSPL:
         emitir_pre: bool = False,
         ruta_salida_pre: Optional[Union[str, Path]] = None,
         ruta_salida_asm: Optional[Union[str, Path]] = None,
-        ruta_salida_e64: Optional[Union[str, Path]] = None,
         incluir_fpu_en_binario: bool = False,
     ) -> ResultadoCompilacion:
-        """Compila un texto SPL (o archivo si `ruta_origen` existe en disco) hasta .e64."""
+        """Compila un texto SPL (o archivo si `ruta_origen` existe en disco) hasta la imagen enlazada."""
         ruta_str = str(ruta_origen) if ruta_origen is not None else None
         res = ResultadoCompilacion(ok=False, fuente_original=fuente, ruta_fuente=ruta_str)
 
@@ -357,7 +355,6 @@ class CompiladorSPL:
         res.asm_completo = ens.asm_completo
         res.ensamblado = ens
         res.binario_e64 = ens.enlace.binario  # imagen absoluta: .text (programa + FPU) y DATOS en cero
-        res.bytes_e64 = res.binario_e64.serializar_e64()
         res.volcado_binario = self._formatear_volcado_compilacion(
             ens, res.binario_e64, incluir_fpu=incluir_fpu_en_binario
         )
@@ -366,11 +363,6 @@ class CompiladorSPL:
             p_asm = Path(ruta_salida_asm).resolve()
             p_asm.parent.mkdir(parents=True, exist_ok=True)
             p_asm.write_text(ens.asm_completo, encoding="utf-8")
-
-        if ruta_salida_e64 is not None:
-            p_e64 = Path(ruta_salida_e64).resolve()
-            p_e64.parent.mkdir(parents=True, exist_ok=True)
-            p_e64.write_bytes(res.bytes_e64)
 
         res.ok = True
         return res
@@ -381,7 +373,6 @@ class CompiladorSPL:
         emitir_pre: bool = False,
         ruta_salida_pre: Optional[Union[str, Path]] = None,
         ruta_salida_asm: Optional[Union[str, Path]] = None,
-        ruta_salida_e64: Optional[Union[str, Path]] = None,
         incluir_fpu_en_binario: bool = False,
     ) -> ResultadoCompilacion:
         """Lee un archivo .spl en disco y ejecuta todo el pipeline de compilación."""
@@ -407,7 +398,6 @@ class CompiladorSPL:
             emitir_pre=emitir_pre,
             ruta_salida_pre=ruta_salida_pre,
             ruta_salida_asm=ruta_salida_asm,
-            ruta_salida_e64=ruta_salida_e64,
             incluir_fpu_en_binario=incluir_fpu_en_binario,
         )
 
@@ -457,7 +447,7 @@ class CompiladorSPL:
                 base_codigo=ens.direccion_base,
                 base_datos=ens.direccion_base + tam_usr,
                 entry_point=ens.direccion_base,
-                origen="CompiladorSPL (.e64)",
+                origen="CompiladorSPL (imagen enlazada)",
             )
             tam_fpu = len(ens.binario_usuario) - tam_usr
             if tam_fpu > 0:
@@ -481,7 +471,7 @@ class CompiladorSPL:
         cpu: Optional[CPU] = None,
     ) -> ResultadoEjecucion:
         """
-        Carga el ejecutable .e64 en RAM mediante CargadorEnigma y lo ejecuta en
+        Carga la imagen enlazada en RAM mediante CargadorEnigma y la ejecuta en
         la CPU Enigma-64, devolviendo el volcado binario real desde RAM, la traza
         paso a paso y los valores finales de registros y memoria global.
         """

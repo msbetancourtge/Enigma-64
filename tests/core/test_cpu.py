@@ -27,8 +27,13 @@ from enigma64.cpu import (
 )
 from enigma64.memoria import RAMMemory
 from enigma64.registros import BancoRegistros, SP_RESET
-from enigma64.ui.servicios import construir_maquina
-from enigma64.ui.servicios.algoritmos import obtener
+from enigma64.cargador import CargadorEnigma
+from enigma64.programas import (
+    PROGRAMA_EUCLIDES,
+    PROGRAMA_FACTORIAL,
+    PROGRAMA_FIBONACCI,
+    inicializar_escenario_prueba,
+)
 
 
 USER_BASE = 0x00200000
@@ -253,24 +258,27 @@ class TestMemoriaYPila(CPUTestCase):
 
 
 class TestIntegracionDocumentada(unittest.TestCase):
-    def test_ejecuta_los_tres_algoritmos_de_la_tarea(self) -> None:
-        esperados = {
-            "factorial": (0x00201008, 120),
-            "euclides": (0x00202010, 6),
-        }
-        for nombre, (direccion, esperado) in esperados.items():
-            maquina = construir_maquina()
-            maquina.algoritmos.cargar(obtener(nombre))
-            estado = maquina.algoritmos.ejecutar()
-            self.assertTrue(estado["detenido"], nombre)
-            self.assertEqual(maquina.memoria.leer(direccion, 8)[0], esperado, nombre)
+    """Los tres algoritmos de la Tarea 9 (enigma64/programas.py) sobre la maquina real."""
 
-        maquina = construir_maquina()
-        maquina.algoritmos.cargar(obtener("fibonacci"))
-        estado = maquina.algoritmos.ejecutar()
-        valores = [maquina.memoria.leer(0x00203000 + i * 8, 8)[0]
-                   for i in range(7)]
-        self.assertTrue(estado["detenido"])
+    def _ejecutar(self, programa) -> RAMMemory:
+        ram, banco = RAMMemory(), BancoRegistros()
+        cpu = CPU(ram=ram, banco=banco)
+        inicializar_escenario_prueba(ram, banco, CargadorEnigma(ram=ram, banco=banco, cpu=cpu), programa)
+        cpu.ejecutar(max_ciclos=100_000)
+        self.assertTrue(cpu.detenido, programa.nombre)
+        return ram
+
+    def test_ejecuta_los_tres_algoritmos_de_la_tarea(self) -> None:
+        esperados = [
+            (PROGRAMA_FACTORIAL, 0x00201008, 120),
+            (PROGRAMA_EUCLIDES, 0x00202010, 6),
+        ]
+        for programa, direccion, esperado in esperados:
+            ram = self._ejecutar(programa)
+            self.assertEqual(ram.mem_read(direccion, 8)[0], esperado, programa.nombre)
+
+        ram = self._ejecutar(PROGRAMA_FIBONACCI)
+        valores = [ram.mem_read(0x00203000 + i * 8, 8)[0] for i in range(7)]
         self.assertEqual(valores, [0, 1, 1, 2, 3, 5, 8])
 
 

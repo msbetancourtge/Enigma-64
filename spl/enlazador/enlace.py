@@ -283,7 +283,7 @@ class EnlazadorEnigma:
     Enlazador de modulos objeto de Enigma-64.
 
     Uso:
-        enlazador = EnlazadorEnigma(["principal.obj", "libmat.obj"])
+        enlazador = EnlazadorEnigma(["principal.tobj", "libmat.tobj"])
         resultado = enlazador.enlazar(direccion_base=0x00200000)
         cargador.cargar_binario(resultado.binario)
 
@@ -297,7 +297,7 @@ class EnlazadorEnigma:
             self.agregar(fuente)
 
     def agregar(self, fuente: FuenteObjeto) -> ModuloObjeto:
-        """Analiza y agrega un modulo (ModuloObjeto, bytes de un .obj o ruta)."""
+        """Analiza y agrega un modulo (ModuloObjeto en memoria o ruta de un .tobj)."""
         modulo = analizar_objeto(fuente)
         self.modulos.append(modulo)
         return modulo

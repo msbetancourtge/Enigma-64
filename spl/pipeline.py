@@ -213,11 +213,11 @@ class ResultadoPipelineSPL:
         # Etapa 4: Enlazador-Cargador y Ejecución en CPU
         if self.enlazador_cargador is not None:
             e = self.enlazador_cargador
-            lineas.append("\n[ETAPA 4/4] ENLAZADOR-CARGADOR (.obj -> .e64) & EJECUCIÓN EN CPU ENIGMA-64")
+            lineas.append("\n[ETAPA 4/4] ENLAZADOR-CARGADOR (modulos objeto -> imagen absoluta) & EJECUCIÓN EN CPU ENIGMA-64")
             lineas.append(sep_menor)
             nombres_mod = [m.nombre for m in e.modulos_analizados]
             total_reub = sum(len(m.reubicaciones) for m in e.modulos_analizados)
-            lineas.append(f"  Módulos .obj enlazados   : {len(e.modulos_analizados)} ({', '.join(nombres_mod)})")
+            lineas.append(f"  Módulos objeto enlazados: {len(e.modulos_analizados)} ({', '.join(nombres_mod)})")
             lineas.append(f"  Marcas de reubicación    : {total_reub} resueltas")
             lineas.append(f"  Dirección base de carga  : 0x{e.direccion_carga:08X}")
             lineas.append(f"  Punto de entrada (PC)    : 0x{e.entry_point:08X}")
@@ -459,7 +459,7 @@ class OrquestadorSPL:
         max_instrucciones: int = 200,
     ) -> EtapaEnlazadorCargadorResult:
         """
-        Analiza los módulos objeto (.obj), los enlaza en un ejecutable .e64,
+        Analiza los módulos objeto, los enlaza en una imagen absoluta,
         lo deposita en la MemoriaRAM con CargadorEnigma y opcionalmente lo ejecuta
         en la CPUEnigma64.
         """
@@ -614,7 +614,6 @@ class OrquestadorSPL:
         emitir_pre: bool = False,
         ruta_salida_pre: Optional[Union[str, Path]] = None,
         ruta_salida_asm: Optional[Union[str, Path]] = None,
-        ruta_salida_e64: Optional[Union[str, Path]] = None,
         ejecutar_cpu: bool = True,
         paso_a_paso: bool = True,
         incluir_fpu: bool = False,
@@ -637,7 +636,6 @@ class OrquestadorSPL:
                 emitir_pre=emitir_pre,
                 ruta_salida_pre=ruta_salida_pre,
                 ruta_salida_asm=ruta_salida_asm,
-                ruta_salida_e64=ruta_salida_e64,
                 incluir_fpu_en_binario=incluir_fpu,
             )
             ruta_str: Optional[str] = str(ruta)
@@ -647,7 +645,6 @@ class OrquestadorSPL:
                 emitir_pre=emitir_pre,
                 ruta_salida_pre=ruta_salida_pre,
                 ruta_salida_asm=ruta_salida_asm,
-                ruta_salida_e64=ruta_salida_e64,
                 incluir_fpu_en_binario=incluir_fpu,
             )
             ruta_str = None

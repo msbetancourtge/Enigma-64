@@ -51,7 +51,6 @@ from spl.enlazador.ejemplos import (
     construir_modulo_principal,
 )
 
-from .objetos_prueba import empaquetar_obj, guardar_obj
 
 BASE = 0x00200000
 
@@ -205,8 +204,8 @@ class TestVolcadoDelModuloObjeto(unittest.TestCase):
                       modulo.formatear_binario_bits())
 
     def test_reserva_y_tabla_de_reubicacion(self) -> None:
-        self.assertIn("  [.bss+0x0000 | 16 B] " + " ".join(["00000000"] * 16) + " -> reserva sin bytes "
-                      "en el archivo: el enlazador la llena con ceros (.bss+0x0000 a .bss+0x000F)",
+        self.assertIn("  [.bss+0x0000 | 16 B] " + " ".join(["00000000"] * 16) + " -> reserva sin "
+                      "contenido: el enlazador la llena con ceros (.bss+0x0000 a .bss+0x000F)",
                       self.volcado)
         self.assertIn("Tabla de reubicacion (6): offsets relativos al inicio de la seccion que se parcha",
                       self.volcado)
@@ -215,10 +214,6 @@ class TestVolcadoDelModuloObjeto(unittest.TestCase):
         self.assertIn("0x001D", fila)
         self.assertIn(FORMULA_REUBICACION[REUB_REL16], fila)
         self.assertTrue(fila.rstrip().endswith("00000000 00000000"))
-
-    def test_binario_y_texto_dan_el_mismo_volcado(self) -> None:
-        desde_binario = ModuloObjeto.deserializar(empaquetar_obj(self.modulo))
-        self.assertEqual(desde_binario.formatear_binario_bits(), self.volcado)
 
     def test_casos_limite(self) -> None:
         modulo = ModuloObjeto("raro", [
@@ -375,17 +370,12 @@ class TestLineaDeComandosBinario(unittest.TestCase):
         return codigo, salida.getvalue()
 
     def test_volcado_de_modulos_y_de_la_imagen(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            libmat_obj = os.path.join(tmp, "libmat.obj")
-            guardar_obj(construir_modulo_libmat(), libmat_obj)
-            e64 = os.path.join(tmp, "programa.e64")
-            codigo, salida = self._ejecutar(RUTA_PRINCIPAL, libmat_obj, "--binario", "--sin-informe", "-o", e64)
-            self.assertTrue(os.path.getsize(e64) > 0)
+        codigo, salida = self._ejecutar(RUTA_PRINCIPAL, RUTA_LIBMAT, "--binario", "--sin-informe", "--mapa")
         self.assertEqual(codigo, 0)
         self.assertIn("Volcado binario del modulo objeto 'principal'", salida)
         self.assertIn("Volcado binario del modulo objeto 'libmat'", salida)
         self.assertIn("Volcado binario del ejecutable enlazado: base de carga 0x00200000", salida)
-        self.assertNotIn("Encabezados de seccion", salida)
+        self.assertNotIn("Modulo objeto 'principal'", salida)
 
     def test_sin_enlazar_solo_los_modulos(self) -> None:
         codigo, salida = self._ejecutar(RUTA_LIBMAT, "--binario", "--sin-informe")

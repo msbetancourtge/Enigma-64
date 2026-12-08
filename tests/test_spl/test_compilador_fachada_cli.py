@@ -9,7 +9,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-from enigma64 import BinarioEnigma
 from spl.compilador import (
     CompiladorSPL,
     ResultadoCompilacion,
@@ -20,7 +19,7 @@ RAIZ = Path(__file__).resolve().parent.parent.parent
 
 
 class TestFachadaCompiladorSPL:
-    def test_compila_emite_pre_asm_e64_y_ejecuta_euclides(self, tmp_path):
+    def test_compila_emite_pre_asm_y_ejecuta_euclides(self, tmp_path):
         fuente = tmp_path / "euclides.spl"
         fuente.write_text(
             """
@@ -47,14 +46,12 @@ class TestFachadaCompiladorSPL:
         )
 
         ruta_asm = tmp_path / "euclides.asm"
-        ruta_e64 = tmp_path / "euclides.e64"
 
         compilador = CompiladorSPL()
         comp = compilador.compilar_archivo(
             fuente,
             emitir_pre=True,
             ruta_salida_asm=ruta_asm,
-            ruta_salida_e64=ruta_e64,
         )
 
         assert isinstance(comp, ResultadoCompilacion)
@@ -62,11 +59,10 @@ class TestFachadaCompiladorSPL:
         assert (tmp_path / "euclides.pre").is_file()
         assert "1071" in comp.codigo_pre and "462" in comp.codigo_pre
         assert ruta_asm.is_file()
-        assert ruta_e64.is_file()
-
-        bin_leido = BinarioEnigma.deserializar_e64(ruta_e64.read_bytes())
-        assert bin_leido.bytes_completos() == comp.binario_e64.bytes_completos()
-        assert bytes(bin_leido.codigo[: len(comp.binario_usuario)]) == comp.binario_usuario
+        # Sin serializacion: solo los textos .pre y .asm; la imagen queda en memoria
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["euclides.asm", "euclides.pre", "euclides.spl"]
+        assert not hasattr(comp, "bytes_e64")
+        assert bytes(comp.binario_e64.codigo[: len(comp.binario_usuario)]) == comp.binario_usuario
 
         ej = compilador.ejecutar(comp, paso_a_paso=True)
         assert isinstance(ej, ResultadoEjecucion)
@@ -136,7 +132,6 @@ class TestCLICompiladorSPL:
             encoding="utf-8",
         )
         asm_out = tmp_path / "salida.asm"
-        e64_out = tmp_path / "salida.e64"
 
         res = subprocess.run(
             [
@@ -150,8 +145,6 @@ class TestCLICompiladorSPL:
                 "--binario",
                 "--ejecutar",
                 "--paso-a-paso",
-                "--e64",
-                str(e64_out),
                 "--sin-asm",
             ],
             capture_output=True,
@@ -161,7 +154,7 @@ class TestCLICompiladorSPL:
         assert res.returncode == 0, res.stderr
         assert (tmp_path / "prog.pre").is_file()
         assert asm_out.is_file()
-        assert e64_out.is_file()
+        assert not list(tmp_path.glob("*.e64"))
         assert "00010100" in res.stdout
         assert "rel. a 0x00200000" in res.stdout
         assert "R5 (RV) = 0x0000000000000015 = 21  (int)" in res.stdout

@@ -267,5 +267,27 @@ def aplicar_tema(raiz) -> ttk.Style:
                background=[("selected", p["elevado"])],
                foreground=[("selected", p["ambar"])])
 
+    # -- tablas (Treeview) y paneles divididos -------------------------------
+    estilo.configure("Treeview", background=p["abismo"], fieldbackground=p["abismo"],
+                     foreground=p["texto"], bordercolor=p["borde"], rowheight=20,
+                     font=mono(9))
+    estilo.map("Treeview", background=[("selected", p["seleccion"])],
+               foreground=[("selected", p["ambar"])])
+    estilo.configure("Treeview.Heading", background=p["elevado_alto"], foreground=p["ambar"],
+                     bordercolor=p["borde"], relief="flat", font=sans(9, True))
+    estilo.map("Treeview.Heading", background=[("active", p["borde"])])
+    estilo.configure("TPanedwindow", background=p["abismo"])
+    estilo.configure("Interno.TNotebook", background=p["noche"])
+
     _APLICADO["si"] = True
     return estilo
+
+
+#: Colores de un widget Text (los ttk no tienen Text propio).
+COLORES_TEXTO: Dict[str, str] = {
+    "background": PALETA["abismo"],
+    "foreground": PALETA["texto"],
+    "insertbackground": PALETA["ambar"],
+    "selectbackground": PALETA["seleccion"],
+    "selectforeground": PALETA["ambar"],
+}

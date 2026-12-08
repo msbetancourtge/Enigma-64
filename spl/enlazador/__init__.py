@@ -1,8 +1,8 @@
 """
 Enlazador del modulo Enlazador-Cargador de Enigma-64 (Noctua Systems).
 
-  * objeto: analisis de modulos objeto reubicables (.obj): cabecera, encabezados
-    de seccion, tablas de exportacion e importacion y marcas de reubicacion.
+  * objeto: modulos objeto reubicables: secciones, tablas de exportacion e
+    importacion y marcas de reubicacion, con su validacion.
   * enlace: asignacion de direcciones, tabla global de simbolos, resolucion de
     importaciones y aplicacion de las marcas sobre la imagen de memoria.
   * lexer y texto: el mismo modulo objeto en formato de texto (.tobj), que se
@@ -10,11 +10,13 @@ Enlazador del modulo Enlazador-Cargador de Enigma-64 (Noctua Systems).
   * binario: volcado en 0 y 1 por instruccion y por palabra, con cada direccion
     relativa a la base de su seccion (o al PC siguiente en los saltos REL16).
 
-El enlazador solo lee modulos objeto (.obj o .tobj) y escribe el ejecutable .e64.
+Los modulos llegan en memoria (enigma64.ensamblador.ensamblar_modulo) o como
+texto .tobj. No hay formatos binarios ni se escriben archivos: la imagen enlazada
+se carga en memoria y el codigo binario se muestra en texto (0 y 1).
 
     from spl.enlazador import EnlazadorEnigma, analizar_objeto
 
-    modulo = analizar_objeto("principal.tobj")      # o "principal.obj"
+    modulo = analizar_objeto("principal.tobj")      # o un ModuloObjeto en memoria
     print(modulo.informe())
     print(modulo.formatear_binario_bits())
 
@@ -23,7 +25,7 @@ El enlazador solo lee modulos objeto (.obj o .tobj) y escribe el ejecutable .e64
     print(resultado.formatear_binario_bits())
     cargador.cargar_binario(resultado.binario)
 
-Linea de comandos:  python -m spl.enlazador modulo.tobj [...] [-o salida.e64] [--tokens] [--binario]
+Linea de comandos:  python -m spl.enlazador modulo.tobj [...] [--base 0x...] [--mapa] [--tokens] [--binario]
 """
 
 from .binario import (
@@ -51,10 +53,8 @@ from .objeto import (
     CLASE_CODIGO,
     CLASE_DATOS,
     CLASE_RESERVA,
-    FLAG_OBJ_ENTRADA,
     LIGADURA_GLOBAL,
     LIGADURA_LOCAL,
-    MAQUINA_ENIGMA64,
     NOMBRE_REUBICACION,
     PERM_EJECUCION,
     PERM_ESCRITURA,
@@ -71,12 +71,6 @@ from .objeto import (
     SIMBOLO_DATO,
     SIMBOLO_FUNCION,
     SIMBOLO_SIN_TIPO,
-    TAM_CABECERA_OBJ,
-    TAM_REUBICACION,
-    TAM_SECCION,
-    TAM_SIMBOLO,
-    VERSION_OBJETO,
-    CabeceraObjeto,
     ErrorEnlazador,
     MarcaReubicacion,
     ModuloObjeto,
@@ -88,12 +82,11 @@ from .objeto import (
 )
 
 __all__ = [
-    # Analisis de modulos objeto (.obj)
+    # Modulos objeto
     "ModuloObjeto",
     "SeccionObjeto",
     "SimboloObjeto",
     "MarcaReubicacion",
-    "CabeceraObjeto",
     "analizar_objeto",
     "texto_permisos",
     # Enlace
@@ -116,14 +109,7 @@ __all__ = [
     "SimboloNoDefinido",
     "SimboloDuplicado",
     "DesbordamientoReubicacion",
-    # Constantes del formato
-    "VERSION_OBJETO",
-    "MAQUINA_ENIGMA64",
-    "FLAG_OBJ_ENTRADA",
-    "TAM_CABECERA_OBJ",
-    "TAM_SECCION",
-    "TAM_SIMBOLO",
-    "TAM_REUBICACION",
+    # Constantes de los modulos objeto
     "SECCION_BITS",
     "SECCION_VACIA",
     "SECCION_ABSOLUTA",

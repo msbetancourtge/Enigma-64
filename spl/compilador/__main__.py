@@ -24,7 +24,7 @@ from spl.compilador.semantico import SIMBOLO_DATOS
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m spl.compilador",
-        description="Compilador SPL de Enigma-64 (Preprocesador -> Lexer -> Parser -> Semántico -> ASM -> .e64 -> CPU)",
+        description="Compilador SPL de Enigma-64 (Preprocesador -> Lexer -> Parser -> Semántico -> ASM -> Ensamblador -> Enlazador -> CPU)",
     )
     parser.add_argument(
         "entrada",
@@ -49,7 +49,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--ejecutar",
         action="store_true",
-        help="Carga el ejecutable .e64 en RAM y lo ejecuta en la CPU Enigma-64",
+        help="Carga la imagen enlazada en RAM y la ejecuta en la CPU Enigma-64",
     )
     parser.add_argument(
         "--paso-a-paso",
@@ -60,10 +60,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--con-fpu",
         action="store_true",
         help="Incluye instrucciones internas de la FPU en --binario y --paso-a-paso",
-    )
-    parser.add_argument(
-        "--e64",
-        help="Guarda el binario ejecutable serializado (.e64) en esta ruta",
     )
     parser.add_argument(
         "--compilar",
@@ -136,7 +132,6 @@ def _quiere_compilacion_completa(args: argparse.Namespace) -> bool:
         args.ejecutar,
         args.paso_a_paso,
         args.con_fpu,
-        args.e64 is not None,
         args.sin_asm,
     ])
 
@@ -152,7 +147,6 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
             args.entrada,
             emitir_pre=args.emitir_pre,
             ruta_salida_asm=args.salida,
-            ruta_salida_e64=args.e64,
             incluir_fpu_en_binario=args.con_fpu,
         )
     else:
@@ -161,7 +155,6 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
             emitir_pre=args.emitir_pre,
             ruta_salida_pre=ruta_pre,
             ruta_salida_asm=args.salida,
-            ruta_salida_e64=args.e64,
             incluir_fpu_en_binario=args.con_fpu,
         )
 
@@ -175,8 +168,6 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
 
     if args.salida:
         err_salida.write(f"[GENERADOR] ensamblador guardado en {args.salida}\n")
-    if args.e64:
-        err_salida.write(f"[E64] imagen ejecutable guardada en {args.e64}\n")
 
     if not args.sin_asm:
         salida.write(comp.asm_completo if args.con_fpu else comp.asm_usuario)
