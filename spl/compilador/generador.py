@@ -23,7 +23,8 @@ Contrato de entrada y salida (Matriz de Modularidad, etapa 5):
 Convención de evaluación y ABI de Enigma-64:
 - R0 = 0 cableado; R1..R4 = argumentos 1..4 (y temporales de expresión);
   R5 (RV) = valor de retorno y acumulador de expresiones; R6 (SP) = puntero de
-  pila (inicia en 0x00400000); R7 (BP) = puntero de marco.
+  pila (inicia en 0xF0000000, el fin de la región de pila: el primer dato queda en
+  0xEFFFFFF8); R7 (BP) = puntero de marco.
 - Argumentos 5+ en llamadas: se apilan de derecha a izquierda en [BP + 16],
   [BP + 24], ... y el llamador limpia la pila tras el CALL.
 - Toda función respalda R1..R4 en su marco tras ENTER para evitar que las
@@ -37,6 +38,7 @@ import struct
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from enigma64.cargador import STACK_END
 from enigma64.ensamblador import _calcular_longitud, ensamblar_modulo
 from spl.compilador.ast_nodos import (
     AccesoCampo,
@@ -99,7 +101,7 @@ from spl.enlazador.objeto import ModuloObjeto
 # ---------------------------------------------------------------------------
 
 DIRECCION_BASE_CODIGO: int = 0x00200000   # direccion de carga por defecto (el programa es reubicable)
-DIRECCION_PILA_INICIAL: int = 0x00400000
+DIRECCION_PILA_INICIAL: int = STACK_END   # 0xF0000000 (enigma64/cargador.py); 1.er dato en 0xEFFFFFF8
 MASK64: int = (1 << 64) - 1
 BIT_SIGNO_64: int = 1 << 63
 
@@ -360,12 +362,10 @@ class GeneradorCodigoSPL(VisitanteAST):
         self,
         tablas_lexicas: Optional[GestorTablasSimbolos] = None,
         emisor: Optional[EmisorASM] = None,
-        plegar_constantes: bool = True,
         tabla_semantica: Optional[TablaSimbolosSemantica] = None,
     ) -> None:
         self.tablas = tablas_lexicas
         self.emisor = emisor if emisor is not None else EmisorASM()
-        self.plegar_constantes = plegar_constantes
         self.tabla_semantica = tabla_semantica
         self.rutinas_fpu_usadas: Set[str] = set()
 
@@ -1063,10 +1063,7 @@ class GeneradorCodigoSPL(VisitanteAST):
         for caso, etq in zip(nodo.casos, etiquetas_casos):
             val_caso = caso.simbolo
             if not isinstance(val_caso, int):
-                const = self._valor_constante(caso.valor)
-                if const is None:
-                    raise ErrorGeneracion("etiqueta case sin valor constante", caso)
-                val_caso = a_con_signo_64(const[0])
+                raise ErrorGeneracion("etiqueta case sin valor resuelto por el semantico", caso)
             self.cargar_constante("R2", val_caso, f"case {val_caso}")
             self.emisor.instr("CMP R1, R2", f"selector == {val_caso} ?")
             self.emisor.instr(f"JZ {etq}", f"ir a case {val_caso}")
@@ -1235,13 +1232,14 @@ class GeneradorCodigoSPL(VisitanteAST):
         return float_a_bits(nodo.valor), "calculado"
 
     def valor_constante(self, nodo: NodoAST) -> Optional[Tuple[int, str]]:
-        """API pública: (valor de 64 bits, descripción) si nodo es constante en compilación."""
+        """API pública: (valor de 64 bits, descripción) si nodo es un literal o un sizeof."""
         return self._valor_constante(nodo)
 
     def _valor_constante(self, nodo: NodoAST) -> Optional[Tuple[int, str]]:
         """
-        Si nodo es constante en compilación devuelve (valor de 64 bits, descripción).
-        Para float el valor es el patrón IEEE 754.
+        Valor de 64 bits de una hoja literal (para float, el patrón IEEE 754) o de
+        un sizeof que el semántico ya resolvió. Sin optimizaciones: no se pliegan
+        coerciones ni signos y una constante con nombre se lee de memoria.
         """
         if isinstance(nodo, LiteralEntero):
             return nodo.valor & MASK64, f"int {nodo.valor}"
@@ -1253,42 +1251,7 @@ class GeneradorCodigoSPL(VisitanteAST):
             bits, origen = self._bits_literal_flotante(nodo)
             return bits, f"float {nodo.lexema or nodo.valor} = 0x{bits:016X} IEEE 754 ({origen})"
         if isinstance(nodo, Sizeof) and isinstance(nodo.simbolo, int):
-            return nodo.simbolo, f"sizeof = {nodo.simbolo} B (resuelto en compilacion)"
-        if isinstance(nodo, Identificador):
-            sim = nodo.simbolo
-            if (
-                isinstance(sim, SimboloVariable)
-                and sim.es_const
-                and sim.valor_constante is not None
-                and sim.tipo.es_escalar
-            ):
-                v = sim.valor_constante
-                if sim.tipo.base == "float":
-                    bits = float_a_bits(float(v))
-                    return bits, f"const {nodo.nombre} = {float(v)} (0x{bits:016X})"
-                entero = int(v) if not isinstance(v, str) else ord(v)
-                return entero & MASK64, f"const {nodo.nombre} = {entero}"
-            return None
-        if not self.plegar_constantes:
-            return None
-        if isinstance(nodo, CoercionTipo) and nodo.destino == "float" and nodo.origen != "float":
-            interno = self._valor_constante(nodo.expresion)
-            if interno is not None:
-                f = float(a_con_signo_64(interno[0]))
-                bits = float_a_bits(f)
-                return bits, f"coercion int->float en compilacion: {f} = 0x{bits:016X}"
-            return None
-        if isinstance(nodo, ExpresionUnaria) and nodo.operador in ("-", "+"):
-            interno = self._valor_constante(nodo.operando)
-            if interno is None:
-                return None
-            if nodo.operador == "+":
-                return interno
-            if self._es_float(nodo):
-                bits = interno[0] ^ BIT_SIGNO_64
-                return bits, f"float {bits_a_float(bits)} = 0x{bits:016X} (signo invertido)"
-            v = (-a_con_signo_64(interno[0])) & MASK64
-            return v, f"int {a_con_signo_64(v)}"
+            return nodo.simbolo, f"sizeof = {nodo.simbolo} B (resuelto por el semantico)"
         return None
 
     def cargar_constante(self, reg: str, valor: int, comentario: str = "") -> None:
@@ -1413,10 +1376,6 @@ class GeneradorCodigoSPL(VisitanteAST):
     # ------------------------------------------------------------------
 
     def visitar_CoercionTipo(self, nodo: CoercionTipo) -> None:
-        constante = self._valor_constante(nodo)
-        if constante is not None:
-            self.cargar_constante("R5", constante[0], f"R5 = {constante[1]}")
-            return
         self.visitar(nodo.expresion)
         if nodo.destino == "float" and nodo.origen != "float":
             self._llamar_fpu(RUTINA_INT_A_FLOAT, mover_r5_a_r1=True,
@@ -1437,10 +1396,6 @@ class GeneradorCodigoSPL(VisitanteAST):
     # ------------------------------------------------------------------
 
     def visitar_ExpresionUnaria(self, nodo: ExpresionUnaria) -> None:
-        constante = self._valor_constante(nodo)
-        if constante is not None:
-            self.cargar_constante("R5", constante[0], f"R5 = {constante[1]}")
-            return
         op = nodo.operador
         self.visitar(nodo.operando)
         if op == "+":
@@ -1663,9 +1618,9 @@ def generar_programa_expresion(
     """
     Programa completo que evalúa expr, deja el resultado en R5 y ejecuta HLT.
 
-    Inicializa SP = BP = 0x00400000; si tam_marco > 0 abre un marco con
-    ENTER tam_marco, de modo que las locales [BP - k] quedan relativas a
-    BP = 0x00400000 - 8. Si la expresión usa la FPU, se enlaza al final el
+    Inicializa SP = BP = DIRECCION_PILA_INICIAL; si tam_marco > 0 abre un marco
+    con ENTER tam_marco, de modo que las locales [BP - k] quedan relativas a
+    BP = DIRECCION_PILA_INICIAL - 8. Si la expresión usa la FPU, se enlaza al final el
     código fuente de enigma64/fpu/ en la misma unidad de ensamblado.
     """
     gen = GeneradorCodigoSPL(tablas_lexicas=tablas_lexicas)
@@ -1886,6 +1841,33 @@ def interpretar_valor(tipo: str, bits: int):
     return a_con_signo_64(bits)
 
 
+def _valor_inicial(gen: GeneradorCodigoSPL, nodo: NodoAST) -> Optional[int]:
+    """
+    Patrón de 64 bits con que se precarga una global al evaluar una expresión,
+    como un dato inicializado: un literal, una constante con nombre, el literal
+    con signo o un entero convertido a float. Con cualquier otro inicializador
+    la global empieza en cero. El código generado no usa este valor.
+    """
+    if isinstance(nodo, CoercionTipo) and nodo.destino == "float":
+        interno = _valor_inicial(gen, nodo.expresion)
+        return None if interno is None else float_a_bits(float(a_con_signo_64(interno)))
+    if isinstance(nodo, ExpresionUnaria) and nodo.operador in ("+", "-"):
+        interno = _valor_inicial(gen, nodo.operando)
+        if interno is None or nodo.operador == "+":
+            return interno
+        return interno ^ BIT_SIGNO_64 if gen._es_float(nodo) else (-a_con_signo_64(interno)) & MASK64
+    sim = getattr(nodo, "simbolo", None)
+    if isinstance(nodo, Identificador) and isinstance(sim, SimboloVariable) and sim.es_const:
+        if sim.valor_constante is None or not sim.tipo.es_escalar:
+            return None
+        if sim.tipo.base == "float":
+            return float_a_bits(float(sim.valor_constante))
+        v = sim.valor_constante
+        return (ord(v) if isinstance(v, str) else int(v)) & MASK64
+    constante = gen.valor_constante(nodo)
+    return None if constante is None else constante[0]
+
+
 def compilar_expresion_spl(
     expresion: str,
     declaraciones: str = "",
@@ -1943,11 +1925,9 @@ def compilar_expresion_spl(
             continue
         inicial = None
         if decl.inicializador is not None:
-            constante = auxiliar.valor_constante(decl.inicializador)
-            if constante is not None:
-                inicial = constante[0]
-                if sim.tipo.base == "float" and decl.inicializador.tipo_inferido != "float":
-                    inicial = float_a_bits(float(a_con_signo_64(inicial)))
+            inicial = _valor_inicial(auxiliar, decl.inicializador)
+            if inicial is not None and sim.tipo.base == "float" and decl.inicializador.tipo_inferido != "float":
+                inicial = float_a_bits(float(a_con_signo_64(inicial)))
         resultado.globales.append(VariableGlobal(   # direccion final: se fija tras enlazar
             nombre=sim.nombre, tipo=str(sim.tipo), direccion=0,
             desplazamiento=sim.desplazamiento, valor_inicial=inicial, es_const=sim.es_const,

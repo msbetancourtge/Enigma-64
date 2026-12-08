@@ -721,15 +721,15 @@ class TestIntegracion(unittest.TestCase):
         self.assertIn("ObjetoInvalido", errores)
         self.assertIn("ERROR LEXICO (linea 2, columna 32)", errores)
 
-    def test_orquestador_spl_acepta_tobj(self) -> None:
-        from spl.__main__ import main as cli_spl
-
-        salida = io.StringIO()
-        with contextlib.redirect_stdout(salida):
-            codigo = cli_spl(["--obj", RUTA_PRINCIPAL, RUTA_LIBMAT, "--sin-tablas"])
-        self.assertEqual(codigo, 0)
-        self.assertIn("Módulos objeto enlazados: 2 (principal, libmat)", salida.getvalue())
-        self.assertIn("Registro retorno R5 (RV) : 42", salida.getvalue())
+    def test_dos_tobj_se_enlazan_cargan_y_ejecutan(self) -> None:
+        ram, banco = RAMMemory(), BancoRegistros()
+        meta = EnlazadorEnigma([RUTA_PRINCIPAL, RUTA_LIBMAT]).enlazar_y_cargar(
+            CargadorEnigma(ram=ram, banco=banco), 0x00200000
+        )
+        CPU(ram=ram, banco=banco).ejecutar(max_ciclos=10_000)
+        self.assertEqual(meta["modulos"], ["principal", "libmat"])
+        self.assertEqual(banco.leer(5), 42)
+        self.assertEqual(_leer64(ram, meta["simbolos"]["resultado"]), 42)
 
     def test_el_emulador_no_depende_de_ply(self) -> None:
         resultado = subprocess.run(

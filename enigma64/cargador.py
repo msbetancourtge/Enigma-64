@@ -58,9 +58,12 @@ LOADER_WORKSPACE_END: int = 0x0011FFFF
 USER_MEM_START: int = 0x00200000
 USER_MEM_END: int = 0xBFFFFFFF
 
-# Region de Pila (Stack Pointer arranca en SP_RESET = 0xEFFFFFFF y crece hacia abajo)
+# Region de Pila [STACK_START, STACK_END): crece hacia abajo. SP_RESET (Tarea 9) apunta a
+# su ultimo byte; los programas del compilador SPL arrancan con SP = STACK_END, de modo que
+# el primer dato apilado queda en 0xEFFFFFF8, alineado a 8 bytes (proyecto RTE).
 STACK_START: int = 0xC0000000
 STACK_TOP_RESET: int = 0xEFFFFFFF
+STACK_END: int = STACK_TOP_RESET + 1  # 0xF0000000
 
 # Limite fisico de 4 GiB direccionables (A[63:32] == 0)
 MAX_PHYSICAL_ADDR: int = 0xFFFFFFFF

@@ -31,7 +31,7 @@ Enigma-64 es un computador Von Neumann de 64 bits con memoria paginada dispersa,
 | `0x00001000` – `0x000FFFFF` | ~1 MiB | Firmware residente y subrutina de carga inicial |
 | `0x00100000` – `0x001FFFFF` | 1 MiB | Área de trabajo del sistema y tablas del monitor |
 | `0x00200000` – `0xBFFFFFFF` | ~3 GiB | Espacio de usuario: código (`.text`), datos (`.data`) y montículo (*heap*) |
-| `0xC0000000` – `0xEFFFFFFF` | 768 MiB | Pila de usuario (*stack*), decrece desde `0xEFFFFFFF` |
+| `0xC0000000` – `0xEFFFFFFF` | 768 MiB | Pila de usuario (*stack*), decrece desde `0xEFFFFFFF`; los programas del compilador SPL arrancan con SP = `0xF0000000` (primer dato en `0xEFFFFFF8`, alineado a 8) |
 | `0xFF000000` – `0xFFFFFFFF` | 16 MiB | Espacio reservado para E/S mapeada en memoria (MMIO) |
 
 ---
@@ -41,7 +41,7 @@ Enigma-64 es un computador Von Neumann de 64 bits con memoria paginada dispersa,
 ```text
 Enigma-64/
 ├── main.py                     Punto de entrada: lanza la interfaz gráfica del emulador
-├── Makefile                    Atajos: escenarios del SPL, pruebas y módulo C
+├── Makefile                    Atajos: programas del SPL por las 4 etapas, pruebas y módulo C
 ├── requirements.txt            Dependencias del proyecto (pytest y ply)
 ├── environment.yml             Entorno conda equivalente
 ├── enigma64/                   Núcleo del emulador
@@ -67,8 +67,8 @@ Enigma-64/
 │   ├── enlazador/              Enlazador-cargador de módulos objeto en memoria o en texto .tobj (lex.py)
 │   ├── traductor/              Traductor de ensamblador CacaoCore-64 a Enigma-64
 │   ├── include/                Cabecera estándar enigma64.h
-│   ├── ejemplos/               Programas de los escenarios integrales del pipeline
-│   └── pipeline.py             Orquestador integral del pipeline SPL (python -m spl)
+│   ├── ejemplos/               Ejemplos en SPL y ensamblador (Taller 01 y librería de estructuras)
+│   └── pipeline.py             Orquestador de las 4 etapas: .pre -> .asm -> módulos reubicables -> RAM -> CPU (python -m spl)
 ├── programas/                  Binarios ejecutables (.bin, .hex, .e64) y bibliotecas
 ├── docs/
 │   ├── reportes/               Reportes técnicos en PDF (Tareas 09, 10, 17 y 27; Taller 01)
@@ -117,8 +117,10 @@ python -m spl.enlazador spl/enlazador/objetos/principal.tobj spl/enlazador/objet
 # Volcado en 0 y 1 de cada módulo y de la imagen enlazada, con la base de cada dirección relativa
 python -m spl.enlazador spl/enlazador/objetos/principal.tobj spl/enlazador/objetos/libmat.tobj --binario --mapa --sin-informe
 
-# Ejecutar el pipeline completo del compilador SPL
-python -m spl --escenario 1
+# Correr un programa por las 4 etapas (preprocesador -> compilador -> ensamblador -> enlazador-cargador)
+# y ejecutarlo en la CPU; sin --taller02 corre los 5 programas del Taller 02
+python -m spl --taller02 1
+python -m spl --spl spl/compilador/programas_taller02/prog4_matrices_2d.spl
 
 # Tokenizar un archivo en ensamblador (analizador léxico del ensamblador SPL)
 python -m spl.ensamblador spl/ensamblador/ejemplos/prueba.asm

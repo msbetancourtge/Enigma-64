@@ -207,14 +207,12 @@ class CompiladorSPL:
         dirs_inclusion: Optional[Sequence[str]] = None,
         definiciones: Optional[Dict[str, Any]] = None,
         direccion_base: int = DIRECCION_BASE_CODIGO,
-        plegar_constantes: bool = True,
         exigir_main: bool = True,
         usar_cabeceras_pre: bool = True,
     ) -> None:
         self.dirs_inclusion = list(dirs_inclusion) if dirs_inclusion is not None else None
         self.definiciones = dict(definiciones) if definiciones is not None else None
         self.direccion_base = direccion_base
-        self.plegar_constantes = plegar_constantes
         self.exigir_main = exigir_main
         self.usar_cabeceras_pre = usar_cabeceras_pre
 

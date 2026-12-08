@@ -10,21 +10,17 @@ CFLAGS ?= -Wall -Wextra -std=c11 -O2
 C_DIR = spl/compilador
 C_TARGET = $(C_DIR)/test_tablas.exe
 
-.PHONY: all pipeline escenario1 escenario2 escenario3 test test-spl test-c clean
+.PHONY: all pipeline programa1 programa2 programa3 programa4 programa5 test test-spl test-c clean
 
 all: test-c pipeline
 
+# Los 5 programas del Taller 02 por las 4 etapas (preprocesador -> compilador -> ensamblador
+# -> enlazador-cargador) y la CPU de Enigma-64
 pipeline:
-	$(PYTHON) -m spl --escenario todos
+	$(PYTHON) -m spl
 
-escenario1:
-	$(PYTHON) -m spl --escenario 1
-
-escenario2:
-	$(PYTHON) -m spl --escenario 2
-
-escenario3:
-	$(PYTHON) -m spl --escenario 3
+programa1 programa2 programa3 programa4 programa5:
+	$(PYTHON) -m spl --taller02 $(subst programa,,$@)
 
 test:
 	$(PYTHON) -m pytest -q
@@ -33,7 +29,7 @@ test-spl:
 	$(PYTHON) -m pytest tests/test_spl -q
 
 test-c:
-	$(PYTHON) -m spl --verificar-c --sin-tablas
+	$(PYTHON) -m spl --verificar-c
 
 clean:
 	-$(MAKE) -C $(C_DIR) clean
