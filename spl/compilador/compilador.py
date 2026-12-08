@@ -26,6 +26,7 @@ from enigma64.cargador import _formatear_imagen_binaria_bits
 from spl.compilador.ast_nodos import ProgramaAST
 from spl.compilador.generador import (
     DIRECCION_BASE_CODIGO,
+    MODOS_ACCESO,
     ErrorGeneracion,
     REGISTROS_TRAZA,
     ResultadoEnsambladoPrograma,
@@ -209,12 +210,16 @@ class CompiladorSPL:
         direccion_base: int = DIRECCION_BASE_CODIGO,
         exigir_main: bool = True,
         usar_cabeceras_pre: bool = True,
+        modo_acceso: str = "enlaces",
     ) -> None:
+        if modo_acceso not in MODOS_ACCESO:
+            raise ValueError(f"modo de acceso '{modo_acceso}' invalido: use {' o '.join(MODOS_ACCESO)}")
         self.dirs_inclusion = list(dirs_inclusion) if dirs_inclusion is not None else None
         self.definiciones = dict(definiciones) if definiciones is not None else None
         self.direccion_base = direccion_base
         self.exigir_main = exigir_main
         self.usar_cabeceras_pre = usar_cabeceras_pre
+        self.modo_acceso = modo_acceso   # variables de funciones contenedoras: 'enlaces' o 'display'
 
     def compilar_texto(
         self,
@@ -322,7 +327,9 @@ class CompiladorSPL:
 
         # 4. Generador de Código SPL -> Ensamblador Enigma-64
         try:
-            asm_usuario, rutinas_fpu = generar_programa_completo(ast, sem, parser.tablas)
+            asm_usuario, rutinas_fpu = generar_programa_completo(
+                ast, sem, parser.tablas, modo_acceso=self.modo_acceso
+            )
             ens = ensamblar_programa_completo(
                 asm_usuario,
                 rutinas_fpu,

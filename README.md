@@ -122,6 +122,10 @@ python -m spl.enlazador spl/enlazador/objetos/principal.tobj spl/enlazador/objet
 python -m spl --taller02 1
 python -m spl --spl spl/compilador/programas_taller02/prog4_matrices_2d.spl
 
+# Compilar y ejecutar con el compilador; --modo-acceso elige cómo se alcanzan las variables
+# de las funciones contenedoras (SPL v3): enlaces de acceso (por omisión) o display
+python -m spl.compilador programa.spl --ejecutar --modo-acceso display
+
 # Tokenizar un archivo en ensamblador (analizador léxico del ensamblador SPL)
 python -m spl.ensamblador spl/ensamblador/ejemplos/prueba.asm
 
@@ -225,6 +229,7 @@ La CPU implementa 41 instrucciones divididas en 6 grupos funcionales:
 - **Preprocesador**: Expansión de macros (simples y parametrizadas), inclusión de cabeceras (`#include`) y compilación condicional (`#ifdef`, `#ifndef`).
 - **Librería de estructuras**: Biblioteca de estructuras de datos (vectores y matrices) importable mediante `#include "estructuras.inc"`.
 - **Compilador SPL**: Analizador léxico PLY para lenguaje imperativo estructurado (tipos primitivos, arreglos, matrices, TDA `struct`, estructuras de control) con gestión integrada de tablas de símbolos (`tablaID`, `tablaNum`, `tablaString`).
+- **Funciones anidadas (SPL v3)**: marco `[BP+0]` BP anterior, `[BP+8]` retorno, `[BP+16]` enlace de acceso, `[BP+24]` 5.º argumento; enlaces de acceso (casos de Aho, Fig. 7.11) o display en la zona estática (`--modo-acceso`). Detalle en `docs/integrantes/informe_integrante3_rte_pila.md`.
 - **Ensamblador SPL**: Analizador léxico PLY de la sintaxis ensambladora de Enigma-64.
 - **Enlazador-Cargador**: Analizador léxico PLY del módulo objeto en texto (`.tobj`), enlace de dos pasadas, reubicación y carga (ver *Enlazador y Cargador de Programas*).
 - **Traductor de compatibilidad**: Traducción automática de ensamblador CacaoCore-64 a Enigma-64 (`LOAD`, `STORE`, `LDB`, `STB`, `LEA`), con reubicación a espacio de usuario y alineación de desplazamientos a múltiplos de 8 bytes; asignación de los 16 registros de CacaoCore a R1–R7 con derrame a memoria, y traducción de su ALU de acumulador a las 16 operaciones de Enigma-64 (`python -m spl.traductor programa.asm --ejecutar`).

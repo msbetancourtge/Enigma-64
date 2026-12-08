@@ -13,7 +13,8 @@ Contrato de entrada y salida (Matriz de Modularidad, etapa 4):
        - Globales: desplazamiento positivo relativo al simbolo DATOS, la zona .bss
          que el enlazador ubica tras el codigo (direccion final conocida al enlazar).
        - Locales: desplazamiento negativo [BP - k] relativo a R7/BP (para ENTER).
-       - Parámetros: argumentos 1..4 en R1..R4; 5.º en adelante en [BP + 16 + 8*(i-4)].
+       - Parámetros: argumentos 1..4 en R1..R4; 5.º en adelante en [BP + 24 + 8*(i-4)]
+         ([BP + 16] es el enlace de acceso que apila el llamador).
        - Campos de TDA: offset positivo relativo a Base(instancia).
        - Matrices 2D: cabecera [Base - 16] = F y [Base - 8] = C (formato mat.asm).
     4. Verificación estricta de tipos, lvalues, const, aridad, prototipos, return,
@@ -121,10 +122,9 @@ PROFUNDIDAD_GLOBAL: int = 0
 PROFUNDIDAD_PRIMER_NIVEL: int = 1
 
 # Desplazamiento respecto a R7/BP del 5.º argumento (los siguientes, +8 cada uno).
-# El contrato 2 del proyecto RTE lo lleva a [BP + 24] cuando el generador apile el
-# enlace de acceso en [BP + 16] (Integrante 3); hasta entonces se conserva [BP + 16]
-# para no romper el código que genera hoy el compilador.
-DESPLAZAMIENTO_ARGS_PILA: int = 16
+# Contrato 2 del proyecto RTE: el generador apila el enlace de acceso en [BP + 16]
+# antes del CALL (Integrante 3), así que el 5.º argumento queda en [BP + 24].
+DESPLAZAMIENTO_ARGS_PILA: int = 24
 
 TIPOS_ENTEROS = frozenset({"int", "char", "bool"})
 TIPOS_NUMERICOS = frozenset({"int", "float", "char", "bool"})

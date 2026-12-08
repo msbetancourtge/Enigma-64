@@ -3,6 +3,7 @@ Punto de entrada CLI del Compilador SPL de Enigma-64 (Noctua Systems).
 
 Uso Fase 2 (compilación completa, volcado binario 0/1 y ejecución paso a paso):
     python -m spl.compilador archivo.spl [-o salida.asm] [--emitir-pre] [--binario] [--ejecutar] [--paso-a-paso]
+                                         [--modo-acceso {enlaces,display}]
 
 Compatibilidad Fase 1 (solo análisis léxico y tablas de símbolos):
     python -m spl.compilador archivo.spl [--sin-tablas] [--solo-lex]
@@ -72,6 +73,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="No imprime el listado .asm completo por salida estándar",
     )
     parser.add_argument(
+        "--modo-acceso",
+        choices=["enlaces", "display"],
+        default="enlaces",
+        help="Acceso a variables de funciones contenedoras: enlaces de acceso (por defecto) o display",
+    )
+    parser.add_argument(
         "--solo-lex",
         action="store_true",
         help="Ejecuta únicamente el analizador léxico de la Fase 1",
@@ -126,6 +133,7 @@ def _quiere_compilacion_completa(args: argparse.Namespace) -> bool:
         return False
     return any([
         args.compilar,
+        args.modo_acceso != "enlaces",
         args.salida is not None,
         args.emitir_pre,
         args.binario,
@@ -137,7 +145,7 @@ def _quiere_compilacion_completa(args: argparse.Namespace) -> bool:
 
 
 def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_salida) -> int:
-    compilador = CompiladorSPL()
+    compilador = CompiladorSPL(modo_acceso=args.modo_acceso)
     ruta_pre = None
     if args.emitir_pre and not args.entrada:
         ruta_pre = Path("stdin.pre")

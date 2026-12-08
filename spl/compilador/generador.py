@@ -25,8 +25,15 @@ Convención de evaluación y ABI de Enigma-64:
   R5 (RV) = valor de retorno y acumulador de expresiones; R6 (SP) = puntero de
   pila (inicia en 0xF0000000, el fin de la región de pila: el primer dato queda en
   0xEFFFFFF8); R7 (BP) = puntero de marco.
-- Argumentos 5+ en llamadas: se apilan de derecha a izquierda en [BP + 16],
-  [BP + 24], ... y el llamador limpia la pila tras el CALL.
+- Marco (contrato 2 del proyecto RTE): [BP + 0] = BP anterior (enlace de
+  control), [BP + 8] = retorno, [BP + 16] = enlace de acceso, [BP + 24] en
+  adelante = argumentos 5+. El llamador apila los argumentos 5+ de derecha a
+  izquierda, luego el enlace de acceso, hace CALL y limpia la pila al volver.
+- Funciones anidadas (SPL v3): cada una se emite tras el epílogo de su padre.
+  Las variables de una contenedora se alcanzan siguiendo enlaces de acceso
+  (modo 'enlaces', casos de Aho Fig. 7.11) o con DISPLAY[profundidad] en la
+  zona estática (modo 'display'); en ese modo [BP + 16] guarda el DISPLAY que
+  la función restaura al volver.
 - Toda función respalda R1..R4 en su marco tras ENTER para evitar que las
   subrutinas FPU o expresiones los sobreescriban.
 """
@@ -102,6 +109,10 @@ from spl.enlazador.objeto import ModuloObjeto
 
 DIRECCION_BASE_CODIGO: int = 0x00200000   # direccion de carga por defecto (el programa es reubicable)
 DIRECCION_PILA_INICIAL: int = STACK_END   # 0xF0000000 (enigma64/cargador.py); 1.er dato en 0xEFFFFFF8
+OFFSET_ENLACE_ACCESO: int = 16            # [BP + 16]: enlace de acceso (o DISPLAY guardado)
+SIMBOLO_DISPLAY: str = "DISPLAY"          # .bss: DISPLAY[d] = BP del marco activo de profundidad d
+MODOS_ACCESO: Tuple[str, ...] = ("enlaces", "display")
+RUTINA_CHECK_STACK: str = "RT_CHECK_STACK"   # runtime: choque pila-montículo y recursión infinita
 MASK64: int = (1 << 64) - 1
 BIT_SIGNO_64: int = 1 << 63
 
@@ -363,11 +374,19 @@ class GeneradorCodigoSPL(VisitanteAST):
         tablas_lexicas: Optional[GestorTablasSimbolos] = None,
         emisor: Optional[EmisorASM] = None,
         tabla_semantica: Optional[TablaSimbolosSemantica] = None,
+        modo_acceso: str = "enlaces",
+        verificar_pila: bool = False,
     ) -> None:
+        if modo_acceso not in MODOS_ACCESO:
+            raise ValueError(f"modo de acceso '{modo_acceso}' invalido: use {' o '.join(MODOS_ACCESO)}")
         self.tablas = tablas_lexicas
         self.emisor = emisor if emisor is not None else EmisorASM()
         self.tabla_semantica = tabla_semantica
+        self.modo_acceso = modo_acceso
+        # RT_CHECK_STACK en cada prólogo: lo activa quien enlace el runtime (rt_heap.asm)
+        self.verificar_pila = verificar_pila
         self.rutinas_fpu_usadas: Set[str] = set()
+        self._anidadas_pendientes: List[DefinicionFuncion] = []
 
         # Estado de la Parte 2 (funciones, marcos, bucles y literales de cadena)
         self._funcion_actual: Optional[FirmaFuncion] = None
@@ -418,6 +437,11 @@ class GeneradorCodigoSPL(VisitanteAST):
         """Desplazamiento respecto a R7/BP del parámetro dentro de la función actual."""
         if simbolo.base_relativa == "R7/BP":
             return simbolo.desplazamiento
+        if self._delta_nivel(nodo) > 0:   # respaldo de R1..R4 en el marco de la contenedora
+            duena = self.tabla_semantica.buscar_funcion(simbolo.funcion) if self.tabla_semantica else None
+            if duena is None:
+                raise ErrorGeneracion(f"parametro '{simbolo.nombre}' sin funcion duena", nodo)
+            return -(duena.tam_locales + TAMANO_PALABRA * (simbolo.desplazamiento + 1))
         if self._funcion_actual is None:
             raise GeneracionPendiente(
                 f"acceso al parametro '{simbolo.nombre}': el prologo que copia R1..R4 al marco "
@@ -429,11 +453,94 @@ class GeneradorCodigoSPL(VisitanteAST):
             offset = -(self._tam_locales_actual + TAMANO_PALABRA * (simbolo.desplazamiento + 1))
         return offset
 
-    def operando_parametro(self, simbolo: SimboloVariable, nodo: NodoAST) -> Tuple[str, str]:
-        """Devuelve (operando_memoria, comentario) relativo a R7/BP para un parámetro."""
+    def operando_parametro(self, simbolo: SimboloVariable, nodo: NodoAST, base: str = "BP") -> Tuple[str, str]:
+        """Devuelve (operando_memoria, comentario) de un parámetro, relativo al BP de su marco."""
         k = self._offset_parametro_bp(simbolo, nodo)
         signo = "-" if k < 0 else "+"
-        return f"[BP {signo} {abs(k)}]", f"parametro '{simbolo.nombre}' @ [BP {signo} {abs(k)}] (relativo a R7/BP)"
+        return (f"[{base} {signo} {abs(k)}]",
+                f"parametro '{simbolo.nombre}' @ [{base} {signo} {abs(k)}] ({self._relativo_a(simbolo, base)})")
+
+    # ------------------------------------------------------------------
+    # Funciones anidadas: marco de una variable, enlace de acceso y display
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _delta_nivel(nodo: NodoAST) -> int:
+        """Niveles entre el uso y la definición que anotó el semántico (0 = marco actual)."""
+        return getattr(nodo, "delta_nivel", 0) or 0
+
+    @staticmethod
+    def _relativo_a(sim: SimboloVariable, base: str) -> str:
+        return "relativo a R7/BP" if base == "BP" else f"relativo al BP de '{sim.funcion}' en {base}"
+
+    def _marco_de(self, sim: SimboloVariable, nodo: NodoAST, reg: str) -> str:
+        """
+        Registro con el BP del marco donde vive sim (local o parámetro): BP si es
+        de la función actual. Si es de una contenedora (delta_nivel = k > 0), deja
+        ese BP en reg: en modo 'enlaces' sigue k enlaces de acceso desde [BP + 16];
+        en modo 'display' lee DISPLAY[profundidad de sim].
+        """
+        k = self._delta_nivel(nodo)
+        if k <= 0:
+            return "BP"
+        if self.modo_acceso == "display":
+            self._cargar_direccion_display(reg, sim.profundidad)
+            self.emisor.instr(f"LOAD {reg}, [{reg} + 0]",
+                              f"{reg} = DISPLAY[{sim.profundidad}] = BP de '{sim.funcion}'")
+            return reg
+        for i in range(k):
+            self.emisor.instr(f"LOAD {reg}, [{'BP' if i == 0 else reg} + {OFFSET_ENLACE_ACCESO}]",
+                              f"{reg} = enlace de acceso {i + 1} de {k} (hacia '{sim.funcion}')")
+        return reg
+
+    def _cargar_direccion_display(self, reg: str, profundidad: int) -> None:
+        """reg = &DISPLAY[profundidad] (LA: el enlazador ubica DISPLAY en la zona estática)."""
+        self.emisor.instr(f"LA {reg}, {SIMBOLO_DISPLAY}+{TAMANO_PALABRA * profundidad}",
+                          f"{reg} = &DISPLAY[{profundidad}] (reubicable)")
+
+    def _apilar_enlace(self, profundidad: int, saltos: Optional[int], nombre: str) -> None:
+        """
+        Apila, justo antes del CALL, lo que el llamado encuentra en [BP + 16]. Solo
+        usa R5: R1..R4 ya llevan los argumentos.
+          - display: el DISPLAY[profundidad] vigente, que el llamado restaura al volver.
+          - enlaces, llamado de primer nivel: 0 (no tiene función contenedora).
+          - enlaces, Aho Fig. 7.11, saltos = prof_llamador - prof_llamado + 1:
+            caso 1 (0): el BP del llamador; caso 2 (1): el enlace del llamador;
+            caso 3 (k > 1): se sube k enlaces por la cadena de acceso.
+        """
+        if self.modo_acceso == "display":
+            self._cargar_direccion_display("R5", profundidad)
+            self.emisor.instr("LOAD R5, [R5 + 0]", f"R5 = DISPLAY[{profundidad}] vigente")
+            self.emisor.instr("PUSH R5", f"[BP + 16] de {nombre}: DISPLAY[{profundidad}] a restaurar")
+            return
+        if profundidad <= 1:
+            self.emisor.instr("PUSH R0", f"[BP + 16] de {nombre}: sin enlace de acceso (primer nivel)")
+            return
+        if saltos is None:
+            raise ErrorGeneracion(f"llamada a '{nombre}' sin saltos_enlace del analizador semantico")
+        if saltos == 0:
+            self.emisor.instr("PUSH BP", f"enlace de acceso de {nombre} = BP del llamador (caso 1: hija directa)")
+            return
+        caso = "caso 2: misma profundidad" if saltos == 1 else f"caso 3: {saltos} enlaces"
+        self.emisor.instr(f"LOAD R5, [BP + {OFFSET_ENLACE_ACCESO}]", f"R5 = enlace de acceso del llamador ({caso})")
+        for _ in range(saltos - 1):
+            self.emisor.instr(f"LOAD R5, [R5 + {OFFSET_ENLACE_ACCESO}]", "R5 = un nivel mas arriba en la cadena")
+        self.emisor.instr("PUSH R5", f"enlace de acceso de {nombre}")
+
+    def _emitir_verificacion_pila(self, linea: int, nombre: str) -> None:
+        """
+        RT_CHECK_STACK(R1 = SP, R2 = línea): el runtime detecta choque pila-montículo o
+        recursión sin fin. Va tras respaldar R1..R4, así que la rutina puede usar R1..R5;
+        debe conservar SP, BP y la pila y volver con RET.
+        """
+        self.emisor.instr("ADD R1, SP, R0", f"R1 = SP con el marco de {nombre} reservado")
+        self.cargar_constante("R2", linea, f"R2 = linea {linea} (para el mensaje de error)")
+        self.emisor.instr(f"CALL {RUTINA_CHECK_STACK}", "runtime: choque pila-monticulo o recursion infinita")
+
+    def _profundidad_maxima(self) -> int:
+        if self.tabla_semantica is None:
+            return 1
+        return max((f.profundidad for f in self.tabla_semantica.todas_las_funciones()), default=1)
 
     def _tipos_tda(self) -> Dict[str, DescriptorTipoTDA]:
         return self.tabla_semantica.tipos if self.tabla_semantica is not None else {}
@@ -516,31 +623,34 @@ class GeneradorCodigoSPL(VisitanteAST):
             sim = nodo.simbolo
             if not isinstance(sim, SimboloVariable):
                 raise ErrorGeneracion(f"identificador '{nodo.nombre}' sin simbolo semantico", nodo)
-            if sim.por_referencia:
-                op, com = self.operando_parametro(sim, nodo)
-                self.emisor.instr(f"LOAD {reg}, {op}", f"{reg} = dir base (por referencia) de {com}")
-            elif sim.ubicacion == "global":
+            if sim.ubicacion == "global":
                 self._cargar_direccion_datos(
                     reg,
                     sim.desplazamiento,
                     f"{reg} = Base({nodo.nombre}) @ {SIMBOLO_DATOS} + {sim.desplazamiento}",
                 )
+                return sim.tipo
+            base = self._marco_de(sim, nodo, reg)
+            if sim.por_referencia:
+                op, com = self.operando_parametro(sim, nodo, base)
+                self.emisor.instr(f"LOAD {reg}, {op}", f"{reg} = dir base (por referencia) de {com}")
             elif sim.ubicacion == "local":
                 signo = "-" if sim.desplazamiento < 0 else "+"
                 self._sumar_constante_a_reg(
                     reg,
-                    "BP",
+                    base,
                     sim.desplazamiento,
-                    f"{reg} = Base({nodo.nombre}) @ [BP {signo} {abs(sim.desplazamiento)}] (relativo a R7/BP)",
+                    f"{reg} = Base({nodo.nombre}) @ [{base} {signo} {abs(sim.desplazamiento)}] "
+                    f"({self._relativo_a(sim, base)})",
                 )
             else:
                 k = self._offset_parametro_bp(sim, nodo)
                 signo = "-" if k < 0 else "+"
                 self._sumar_constante_a_reg(
                     reg,
-                    "BP",
+                    base,
                     k,
-                    f"{reg} = dir param '{nodo.nombre}' @ [BP {signo} {abs(k)}] (relativo a R7/BP)",
+                    f"{reg} = dir param '{nodo.nombre}' @ [{base} {signo} {abs(k)}] ({self._relativo_a(sim, base)})",
                 )
             return sim.tipo
 
@@ -811,12 +921,13 @@ class GeneradorCodigoSPL(VisitanteAST):
                 self._emitir_inicializacion_variable(decl, es_global=True)
 
         self.emisor.instr("CALL SPL_INIT_CADENAS", "inicializar literales de cadena en .data")
+        self._apilar_enlace(1, None, "main")
         self.emisor.instr("CALL FN_main", "invocar funcion principal main()")
+        self._sumar_constante_a_reg("SP", "SP", TAMANO_PALABRA, f"liberar [BP + 16] (+{TAMANO_PALABRA} B)")
         self.emisor.instr("HLT", "fin de ejecucion, resultado en R5 (RV)")
 
         for fn in nodo.funciones():
-            if not fn.es_prototipo and fn.cuerpo is not None:
-                self.visitar_DefinicionFuncion(fn)
+            self.visitar_DefinicionFuncion(fn)
 
         self.emisor.etiqueta("SPL_INIT_CADENAS", "inicializacion de cadenas literales en .data")
         for off_cad, raw_bytes in self._cadenas_literales:
@@ -845,6 +956,11 @@ class GeneradorCodigoSPL(VisitanteAST):
             f".bss {SIMBOLO_DATOS}, {self.tamano_datos}",
             "globales y cadenas, en cero hasta que el programa las inicializa",
         )
+        if self.modo_acceso == "display":
+            self.emisor.instr(
+                f".bss {SIMBOLO_DISPLAY}, {TAMANO_PALABRA * (self._profundidad_maxima() + 1)}",
+                "display: DISPLAY[d] = BP del marco activo de profundidad d",
+            )
 
     def visitar_DefinicionTDA(self, nodo: DefinicionTDA) -> None:
         return None
@@ -859,6 +975,15 @@ class GeneradorCodigoSPL(VisitanteAST):
     def visitar_DefinicionFuncion(self, nodo: DefinicionFuncion) -> None:
         if nodo.es_prototipo or nodo.cuerpo is None:
             return None
+        if self._funcion_actual is not None:
+            # Anidada: se emite después del epílogo del padre, fuera de su cuerpo
+            self._anidadas_pendientes.append(nodo)
+            return None
+        self._emitir_funcion(nodo)
+        while self._anidadas_pendientes:
+            self._emitir_funcion(self._anidadas_pendientes.pop(0))
+
+    def _emitir_funcion(self, nodo: DefinicionFuncion) -> None:
         firma = nodo.simbolo if isinstance(nodo.simbolo, FirmaFuncion) else None
         if firma is None and self.tabla_semantica is not None:
             firma = self.tabla_semantica.funciones.get(nodo.nombre)
@@ -875,7 +1000,7 @@ class GeneradorCodigoSPL(VisitanteAST):
                 nodo,
             )
 
-        self.emisor.etiqueta(f"FN_{nodo.nombre}", f"funcion {firma.retorno} {nodo.nombre}()")
+        self.emisor.etiqueta(f"FN_{firma.etiqueta}", f"funcion {firma.retorno} {firma.nombre_calificado}()")
         self.emisor.instr(
             f"ENTER {tam_marco}",
             f"prologo: locales={firma.tam_locales} B + respaldo params={tam_respaldo} B (rel. a R7/BP)",
@@ -888,7 +1013,7 @@ class GeneradorCodigoSPL(VisitanteAST):
 
         self._funcion_actual = firma
         self._tam_locales_actual = firma.tam_locales
-        self._etiqueta_retorno = self.emisor.nueva_etiqueta(f"RET_{nodo.nombre.upper()}")
+        self._etiqueta_retorno = self.emisor.nueva_etiqueta(f"RET_{firma.etiqueta.upper()}")
         self._offsets_params_reg = {
             s.desplazamiento: -(firma.tam_locales + TAMANO_PALABRA * (s.desplazamiento + 1))
             for s in params_reg
@@ -902,10 +1027,20 @@ class GeneradorCodigoSPL(VisitanteAST):
                     f"STORE {reg_arg}, [BP - {abs(off)}]",
                     f"respaldar param '{s.nombre}' ({reg_arg}) en [BP - {abs(off)}] (relativo a R7/BP)",
                 )
+            if self.verificar_pila:
+                self._emitir_verificacion_pila(nodo.linea, nodo.nombre)
+            if self.modo_acceso == "display":
+                self._cargar_direccion_display("R5", firma.profundidad)
+                self.emisor.instr("STORE BP, [R5 + 0]", f"DISPLAY[{firma.profundidad}] = BP de {nodo.nombre}")
             for elem in nodo.cuerpo.elementos:
                 self.visitar(elem)
         finally:
             self.emisor.etiqueta(self._etiqueta_retorno, f"epilogo de {nodo.nombre}")
+            if self.modo_acceso == "display":
+                self.emisor.instr(f"LOAD R4, [BP + {OFFSET_ENLACE_ACCESO}]",
+                                  f"R4 = DISPLAY[{firma.profundidad}] del llamador")
+                self._cargar_direccion_display("R3", firma.profundidad)
+                self.emisor.instr("STORE R4, [R3 + 0]", f"restaurar DISPLAY[{firma.profundidad}] (R5 intacto)")
             self.emisor.instr("LEAVE", "restaurar SP y BP previos")
             self.emisor.instr("RET", "retornar al llamador (valor en R5)")
             self._funcion_actual = prev_fn
@@ -1162,13 +1297,14 @@ class GeneradorCodigoSPL(VisitanteAST):
         nombre = nodo.nombre
         if nombre is None:
             raise ErrorGeneracion("llamada indirecta no soportada", nodo)
-        if self.tabla_semantica is not None:
+        firma = nodo.simbolo if isinstance(nodo.simbolo, FirmaFuncion) else None
+        if firma is None and self.tabla_semantica is not None:
             firma = self.tabla_semantica.funciones.get(nombre)
-            if firma is not None and not firma.definida and not firma.es_intrinseca:
-                raise ErrorGeneracion(
-                    f"la funcion '{nombre}' solo tiene prototipo y no esta definida",
-                    nodo,
-                )
+        if firma is not None and not firma.definida and not firma.es_intrinseca:
+            raise ErrorGeneracion(
+                f"la funcion '{nombre}' solo tiene prototipo y no esta definida",
+                nodo,
+            )
         args = nodo.argumentos
         n = len(args)
 
@@ -1182,10 +1318,11 @@ class GeneradorCodigoSPL(VisitanteAST):
             for reg_idx in range(1, min(4, n) + 1):
                 self.emisor.instr(f"POP R{reg_idx}", f"R{reg_idx} = arg #{reg_idx}")
 
-        self.emisor.instr(f"CALL FN_{nombre}", f"llamar {nombre}(), retorno en R5 (RV)")
-        if n > 4:
-            extra = TAMANO_PALABRA * (n - 4)
-            self._sumar_constante_a_reg("SP", "SP", extra, f"liberar {n - 4} args en pila (+{extra} B)")
+        self._apilar_enlace(firma.profundidad if firma else 1, getattr(nodo, "saltos_enlace", None), nombre)
+        self.emisor.instr(f"CALL FN_{firma.etiqueta if firma else nombre}", f"llamar {nombre}(), retorno en R5 (RV)")
+        extra = TAMANO_PALABRA * (1 + max(0, n - 4))
+        en_pila = f"[BP + 16] y {n - 4} args" if n > 4 else "[BP + 16]"
+        self._sumar_constante_a_reg("SP", "SP", extra, f"liberar {en_pila} (+{extra} B)")
 
     def visitar_LiteralCadena(self, nodo: LiteralCadena) -> None:
         if nodo.valor in self._mapa_cadenas:
@@ -1292,11 +1429,12 @@ class GeneradorCodigoSPL(VisitanteAST):
         if sim.ubicacion == "global":
             self._cargar_direccion_datos(reg_dir, sim.desplazamiento, f"{reg_dir} = dir de {nodo.nombre} (reubicable)")
             return f"[{reg_dir} + 0]", f"{nodo.nombre} @ {SIMBOLO_DATOS} + {sim.desplazamiento}"
+        base = self._marco_de(sim, nodo, reg_dir)
         if sim.ubicacion == "local":
             k = sim.desplazamiento
             signo = "-" if k < 0 else "+"
-            return f"[BP {signo} {abs(k)}]", f"{nodo.nombre} @ [BP {signo} {abs(k)}] (relativo a R7/BP)"
-        return self.operando_parametro(sim, nodo)
+            return f"[{base} {signo} {abs(k)}]", f"{nodo.nombre} @ [{base} {signo} {abs(k)}] ({self._relativo_a(sim, base)})"
+        return self.operando_parametro(sim, nodo, base)
 
     def _es_hoja(self, nodo: NodoAST) -> bool:
         """Hoja = se puede cargar en un registro sin usar R1..R5 como temporales."""
@@ -1665,13 +1803,16 @@ def generar_programa_completo(
     resultado_semantico: Optional[ResultadoSemantico] = None,
     tablas_lexicas: Optional[GestorTablasSimbolos] = None,
     tabla_semantica: Optional[TablaSimbolosSemantica] = None,
+    modo_acceso: str = "enlaces",
+    verificar_pila: bool = False,
 ) -> Tuple[str, Tuple[str, ...]]:
     """
     Genera el código ensamblador completo para un ProgramaAST anotado.
     Devuelve (asm_usuario, rutinas_fpu_usadas_ordenadas).
     """
     tabla_sem = tabla_semantica or (resultado_semantico.tabla if resultado_semantico is not None else None)
-    gen = GeneradorCodigoSPL(tablas_lexicas=tablas_lexicas, tabla_semantica=tabla_sem)
+    gen = GeneradorCodigoSPL(tablas_lexicas=tablas_lexicas, tabla_semantica=tabla_sem,
+                             modo_acceso=modo_acceso, verificar_pila=verificar_pila)
     asm = gen.generar_programa(programa, tabla_sem)
     return asm, tuple(sorted(gen.rutinas_fpu_usadas))
 
@@ -2209,6 +2350,10 @@ __all__ = [
     "main",
     "DIRECCION_BASE_CODIGO",
     "DIRECCION_PILA_INICIAL",
+    "MODOS_ACCESO",
+    "OFFSET_ENLACE_ACCESO",
+    "RUTINA_CHECK_STACK",
+    "SIMBOLO_DISPLAY",
     "RUTINAS_FPU_ARITMETICAS",
     "RUTINA_FCMP",
     "RUTINA_INT_A_FLOAT",
