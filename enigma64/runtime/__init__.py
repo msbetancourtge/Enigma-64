@@ -120,7 +120,8 @@ OFF_EST_VISITAS: int = 80
 OFF_EST_LIMITE_PILA: int = 88
 OFF_EST_N_DIVISIONES: int = 96
 OFF_EST_PICO_OCUPADO: int = 104
-TAM_ESTADO_HEAP: int = 112
+OFF_EST_RAICES_ESTATICAS: int = 112
+TAM_ESTADO_HEAP: int = 120
 
 CAMPOS_ESTADO: Dict[str, int] = {
     "base": OFF_EST_BASE,
@@ -137,6 +138,7 @@ CAMPOS_ESTADO: Dict[str, int] = {
     "limite_pila": OFF_EST_LIMITE_PILA,
     "n_divisiones": OFF_EST_N_DIVISIONES,
     "pico_ocupado": OFF_EST_PICO_OCUPADO,
+    "raices_estaticas": OFF_EST_RAICES_ESTATICAS,
 }
 
 PILA_INICIAL: int = 0xF0000000
@@ -432,6 +434,7 @@ __all__ = [
     "MASCARA_COLOR",
     "CAMPOS_ESTADO",
     "TAM_ESTADO_HEAP",
+    "OFF_EST_RAICES_ESTATICAS",
     "LIMITE_PILA_DEFECTO",
     "TAM_PILA_MAXIMA",
     "BloqueHeap",

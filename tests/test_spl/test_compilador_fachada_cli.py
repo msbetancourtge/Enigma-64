@@ -92,12 +92,13 @@ class TestFachadaCompiladorSPL:
         comp = compilador.compilar(fuente, incluir_fpu_en_binario=True)
         assert comp.ok, comp.errores
         # El enlazador ubica .text del programa, .text de la FPU, el .text del runtime RTE
-        # (RT_CHECK_STACK en cada prologo) y despues las reservas: DATOS y RT_HEAP_ESTADO
+        # (RT_CHECK_STACK en cada prologo) y despues las reservas: DATOS,
+        # RT_HEAP_ESTADO y la cola/metadatos del recolector.
         mapa = [(u.modulo, u.seccion) for u in comp.enlace.mapa]
         assert mapa == [
             ("programa", ".text"), ("fpu", ".text"),
             ("rt_heap", ".text"), ("rt_gc", ".text"), ("rt_errores", ".text"),
-            ("programa", ".bss"), ("rt_heap", ".bss"),
+            ("programa", ".bss"), ("rt_heap", ".bss"), ("rt_gc", ".bss"),
         ]
         assert comp.enlace.simbolos["FMUL"] > comp.direccion_base
         assert comp.direccion_datos >= comp.direccion_base + len(comp.binario_usuario)

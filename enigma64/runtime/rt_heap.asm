@@ -20,7 +20,7 @@
 ;   El bloque siguiente empieza en hdr + 32 + tamano_util; el anterior se
 ;   obtiene leyendo su pie en hdr - 8 (fusion O(1) hacia atras).
 ;
-; ESTADO GLOBAL: .bss RT_HEAP_ESTADO (112 B, una palabra de 8 B por campo)
+; ESTADO GLOBAL: .bss RT_HEAP_ESTADO (120 B, palabras de 8 B)
 ;   +0   BASE            primer hdr del montículo (0 = sin inicializar)
 ;   +8   FIN             BASE + tamano (exclusivo)
 ;   +16  POLITICA        0 = first-fit, 1 = best-fit
@@ -41,7 +41,8 @@
 ; BP; R5 lleva el resultado. Los errores van a RT_ERROR(R1 = codigo, R2 = linea)
 ; de spl/compilador/rt_errores.py, que imprime por MMIO 0xFF001010 y hace HLT.
 ;
-;   RT_HEAP_INIT(R1 = base, R2 = tamano, R3 = politica)        -> R5 = BASE
+;   RT_HEAP_INIT(R1 = base, R2 = tamano, R3 = politica,
+;                R4 = inicio de raices estaticas (DATOS))       -> R5 = BASE
 ;   RT_ALLOC(R1 = tamano_bytes, R2 = linea)                    -> R5 = ptr
 ;   RT_FREE(R1 = ptr, R2 = linea)                              -> R5 = 0
 ;   RT_CHECK_STACK(R1 = sp, R2 = linea)                        -> R5 = 0
@@ -53,7 +54,7 @@
 ; ==============================================================================
 
 ; ------------------------------------------------------------------------------
-; RT_HEAP_INIT(R1 = base, R2 = tamano, R3 = politica) -> R5 = base
+; RT_HEAP_INIT(R1 = base, R2 = tamano, R3 = politica, R4 = DATOS) -> R5 = base
 ; Deja un unico bloque libre que ocupa todo el montículo y pone en cero las
 ; metricas. El tamano se trunca a multiplo de 8; si no cabe un bloque minimo
 ; (40 B) el montículo queda vacio y toda reserva termina en memoria agotada.
@@ -70,6 +71,8 @@ RT_HEAP_INIT:
     ADD R5, R1, R2
     STORE R5, [R4 + 8]            ; FIN = BASE + tamano
     STORE R3, [R4 + 16]           ; POLITICA
+    LOAD R3, [SP + 0]             ; recuperar R4 recibido (DATOS)
+    STORE R3, [R4 + 112]          ; raíz estática inicial
     STORE R1, [R4 + 24]           ; TOPE = BASE (nada ocupado todavia)
     ADDI R5, R0, 1
     STORE R5, [R4 + 32]           ; LISTO = 1
@@ -473,4 +476,4 @@ RTH_CS_RECURSION:
     ADDI R1, R0, 1                ; recursion infinita
     JMP RT_ERROR
 
-.bss RT_HEAP_ESTADO, 112
+.bss RT_HEAP_ESTADO, 120

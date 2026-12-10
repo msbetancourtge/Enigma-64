@@ -1429,7 +1429,7 @@ class GeneradorCodigoSPL(VisitanteAST):
             self.rutinas_runtime_usadas.add(r)
 
     def _emitir_inicializacion_heap(self) -> None:
-        """Emite RT_HEAP_INIT(R1=HEAP, R2=tam_heap, R3=politica) en SPL_INICIO."""
+        """Emite RT_HEAP_INIT(R1=HEAP, R2=tam_heap, R3=politica, R4=DATOS)."""
         self._marcar_runtime(RUTINA_HEAP_INIT, RUTINA_ERROR)
         cod_politica = POLITICAS_HEAP[self.politica_heap]
         self.emisor.instr(f"LA R1, {SIMBOLO_HEAP}", f"R1 = base del monticulo ({SIMBOLO_HEAP}, reubicable)")
@@ -1438,6 +1438,7 @@ class GeneradorCodigoSPL(VisitanteAST):
             f"ADDI R3, R0, {cod_politica}",
             f"R3 = politica heap ({cod_politica} = {self.politica_heap})",
         )
+        self.emisor.instr("LA R4, DATOS", "R4 = inicio de raíces estáticas para el recolector")
         self.emisor.instr(f"CALL {RUTINA_HEAP_INIT}", "inicializar administrador de memoria dinamica")
 
     def visitar_ExprNull(self, nodo: ExprNull) -> None:

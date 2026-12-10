@@ -118,14 +118,22 @@ def correr(
     iniciar: bool = True,
     modulo_gc=None,
     max_pasos: int = 400_000,
+    raices_estaticas: bool = False,
 ) -> Maquina:
     """SP = 0xF0000000, RT_HEAP_INIT(HEAPT, tam_heap, politica), cuerpo y HLT."""
     lineas = ["SPL_INICIO:", *_cargar("SP", 0xF0000000), "    ADD BP, SP, R0"]
     if iniciar:
         lineas += ["    LA R1, HEAPT", *_cargar("R2", tam_heap), f"    ADDI R3, R0, {politica}",
+                   "    LA R4, RANURAS" if raices_estaticas else "    ADD R4, R1, R2",
                    "    CALL RT_HEAP_INIT"]
-    lineas += list(cuerpo) + ["    HLT", f".bss HEAPT, {max(tam_heap, 8)}", f".bss RANURAS, {8 * ranuras}"]
-    gc = modulo_gc if modulo_gc is not None else modulo_rt_gc()
+    lineas += list(cuerpo) + ["    HLT", f".bss RANURAS, {8 * ranuras}", f".bss HEAPT, {max(tam_heap, 8)}"]
+    # Esta batería verifica el administrador de heap de forma aislada; los
+    # escenarios de marcar-y-barrer y la integración con el GC real viven en
+    # tests/test_rt_gc.py. Mantener el recolector nulo aquí permite probar que
+    # RT_ALLOC invoca el gancho antes de informar memoria agotada.
+    gc = modulo_gc if modulo_gc is not None else ensamblar_modulo(
+        CODIGO_RT_GC_NULO_ASM, "rt_gc_nulo", exportar=("RT_GC_COLLECT",), entrada=None
+    )
     ens = ensamblar_programa_completo("\n".join(lineas) + "\n", modulos_runtime_extra=[modulo_rt_heap(), gc])
     ram, banco, perif = RAMMemory(), BancoRegistros(), Perifericos()
     cpu = CPU(ram=ram, banco=banco, perifericos=perif)
