@@ -24,9 +24,17 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 import spl.compilador.lexer as modulo_lexer
 from enigma64 import CPU, BancoRegistros, CargadorEnigma, RAMMemory
 from enigma64.ensamblador import listar_instrucciones
+from enigma64.runtime import (
+    SIMBOLO_ESTADO_HEAP,
+    BloqueHeap,
+    leer_bloques_heap,
+    leer_estado_heap,
+    verificar_invariantes,
+)
 from spl.compilador.ast_nodos import CAMPOS_ANOTACION, EspecificadorTipo, NodoAST, formatear_ast
 from spl.compilador.compilador import CompiladorSPL, ResultadoCompilacion, ResultadoEjecucion
-from spl.compilador.generador import DIRECCION_BASE_CODIGO
+from spl.compilador.generador import DIRECCION_BASE_CODIGO, SIMBOLO_DISPLAY
+from spl.compilador.rt_errores import TAMANO_HEAP_DEFECTO
 from spl.compilador.lexer import PALABRAS_RESERVADAS, CompiladorLexer
 from spl.compilador.parser import CompiladorParser
 from spl.enlazador.binario import decodificar
@@ -35,11 +43,19 @@ from spl.enlazador.objeto import NOMBRE_REUBICACION, ModuloObjeto, texto_permiso
 
 RAIZ = Path(__file__).resolve().parents[2]
 DIR_EJEMPLOS = RAIZ / "spl" / "compilador" / "programas_taller02"
+DIR_EJEMPLOS_RTE = RAIZ / "spl" / "compilador" / "programas_proyecto"
 
 #: Programas del Taller 02 que se ofrecen como ejemplo: (nombre del archivo, ruta).
 EJEMPLOS: Tuple[Tuple[str, Path], ...] = tuple(
     (ruta.name, ruta) for ruta in sorted(DIR_EJEMPLOS.glob("*.spl"))
 )
+
+
+def ejemplos_rte() -> Tuple[Tuple[str, Path], ...]:
+    """Escenarios del Proyecto Final RTE disponibles en programas_proyecto/."""
+    if not DIR_EJEMPLOS_RTE.is_dir():
+        return ()
+    return tuple((ruta.name, ruta) for ruta in sorted(DIR_EJEMPLOS_RTE.glob("*.spl")))
 
 #: Etapas en el orden de la cadena, con el nombre que ve el usuario.
 ETAPAS: Tuple[Tuple[str, str], ...] = (
@@ -159,6 +175,9 @@ class ResultadoPipeline:
     informe_semantico: str
     asm: str
     listados: List[ListadoModulo]
+    modo_acceso: str = "enlaces"
+    politica_heap: str = "first-fit"
+    tam_heap: int = TAMANO_HEAP_DEFECTO
 
     @property
     def ok(self) -> bool:
@@ -208,6 +227,9 @@ def compilar(
     fuente: str,
     direccion_base: int = DIRECCION_BASE_CODIGO,
     ruta: Optional[Path] = None,
+    modo_acceso: str = "enlaces",
+    politica_heap: str = "first-fit",
+    tam_heap: int = TAMANO_HEAP_DEFECTO,
 ) -> ResultadoPipeline:
     """
     Compila el texto del editor. Si vino de un archivo, sus #include se buscan
@@ -215,7 +237,13 @@ def compilar(
     """
     nombre = ruta.name if ruta is not None else "fuente.spl"
     dirs = [str(ruta.parent)] if ruta is not None else None
-    compilacion = CompiladorSPL(dirs_inclusion=dirs, direccion_base=direccion_base).compilar_texto(fuente)
+    compilacion = CompiladorSPL(
+        dirs_inclusion=dirs,
+        direccion_base=direccion_base,
+        modo_acceso=modo_acceso,
+        politica_heap=politica_heap,
+        tam_heap=tam_heap,
+    ).compilar_texto(fuente)
 
     pre = compilacion.preprocesamiento
     mapa = pre.mapa_lineas if pre is not None else []
@@ -290,6 +318,9 @@ def compilar(
         informe_semantico=sem.tabla.generar_informe() if sem is not None else "",
         asm=compilacion.asm_usuario,
         listados=listados,
+        modo_acceso=modo_acceso,
+        politica_heap=politica_heap,
+        tam_heap=tam_heap,
     )
 
 
@@ -477,13 +508,182 @@ def cargar(resultado: ResultadoPipeline) -> ResultadoCarga:
 
 def ejecutar(resultado: ResultadoPipeline, max_instrucciones: int = 2_000_000) -> ResultadoEjecucion:
     """Carga la imagen y la ejecuta hasta HLT guardando la traza paso a paso."""
-    compilador = CompiladorSPL(direccion_base=resultado.direccion_base)
+    compilador = CompiladorSPL(
+        direccion_base=resultado.direccion_base,
+        modo_acceso=resultado.modo_acceso,
+        politica_heap=resultado.politica_heap,
+        tam_heap=resultado.tam_heap,
+    )
     return compilador.ejecutar(
         resultado.compilacion, paso_a_paso=True, max_instrucciones=max_instrucciones
     )
 
 
+# ---------------------------------------------------------------------------
+# Inspeccion del Entorno de Ejecucion (RTE): Pila, Monticulo, GC y MMIO
+# ---------------------------------------------------------------------------
+
+@dataclass
+class MarcoPila:
+    """Un registro de activacion leido desde la RAM de Enigma-64."""
+
+    indice: int
+    bp: int
+    enlace_control: int
+    dir_retorno: int
+    enlace_acceso: int
+
+
+@dataclass
+class ResumenRTE:
+    """Foto del Entorno de Ejecucion (pila, display, monticulo con GC tricolor y MMIO)."""
+
+    modo_acceso: str
+    politica_heap: str
+    tam_heap: int
+    sp: int
+    bp: int
+    sp_minimo: int
+    marcos_pila: List[MarcoPila]
+    display: List[Tuple[int, int]]
+    heap_activo: bool
+    estado_heap: Dict[str, int]
+    bloques_heap: List[BloqueHeap]
+    invariantes_heap: List[str]
+    salida_mmio: str
+    instrucciones: int
+    ciclos: int
+
+    @property
+    def conteo_colores(self) -> Dict[str, int]:
+        conteo = {"blanco": 0, "gris": 0, "negro": 0, "libre": 0}
+        for b in self.bloques_heap:
+            if not b.ocupado:
+                conteo["libre"] += 1
+            else:
+                conteo[b.nombre_color] = conteo.get(b.nombre_color, 0) + 1
+        return conteo
+
+
+def _leer_palabra_segura(ram: RAMMemory, direccion: int) -> Optional[int]:
+    if direccion <= 0 or (direccion & 7) != 0:
+        return None
+    try:
+        val, _ = ram.mem_read(direccion, 8)
+        return None if val is None else int(val)
+    except Exception:
+        return None
+
+
+def _recorrer_pila(ram: RAMMemory, bp_inicial: int, limite: int = 32) -> List[MarcoPila]:
+    """Recorre la cadena de enlaces de control [BP+0] desde bp_inicial."""
+    marcos: List[MarcoPila] = []
+    visitados = set()
+    bp = bp_inicial
+    while bp and bp not in visitados and len(marcos) < limite:
+        visitados.add(bp)
+        enlace_ctrl = _leer_palabra_segura(ram, bp)
+        dir_ret = _leer_palabra_segura(ram, bp + 8)
+        enlace_acc = _leer_palabra_segura(ram, bp + 16)
+        if enlace_ctrl is None or dir_ret is None or enlace_acc is None:
+            break
+        if enlace_ctrl == 0 and dir_ret == 0 and enlace_acc == 0:
+            break
+        marcos.append(MarcoPila(
+            indice=len(marcos),
+            bp=bp,
+            enlace_control=enlace_ctrl,
+            dir_retorno=dir_ret,
+            enlace_acceso=enlace_acc,
+        ))
+        if enlace_ctrl <= bp or enlace_ctrl >= 0xF0000000:
+            break
+        bp = enlace_ctrl
+    return marcos
+
+
+def inspeccionar_rte(
+    ejecucion: ResultadoEjecucion,
+    *,
+    modo_acceso: Optional[str] = None,
+    politica_heap: Optional[str] = None,
+    tam_heap: Optional[int] = None,
+) -> ResumenRTE:
+    """Extrae el estado de pila, DISPLAY, monticulo tricolor y pantalla MMIO."""
+    comp = ejecucion.compilacion
+    simbolos = dict(comp.enlace.simbolos) if comp.enlace is not None else {}
+
+    sp = int(ejecucion.registros_finales.get("R6", 0))
+    bp = int(ejecucion.registros_finales.get("R7", 0))
+    sp_min = sp
+    bp_profundo = bp
+    for paso in ejecucion.traza:
+        sp_p = paso.registros.get("SP", sp)
+        bp_p = paso.registros.get("BP", bp)
+        if 0 < sp_p < sp_min:
+            sp_min = sp_p
+        if 0 < bp_p < 0xF0000000 and (bp_profundo == 0 or bp_profundo >= 0xF0000000 or bp_p < bp_profundo):
+            bp_profundo = bp_p
+
+    # Si el programa termino limpiamente (BP regreso a 0xF0000000), inspeccionar
+    # los marcos aun visibles en RAM desde el BP mas profundo alcanzado.
+    marcos = _recorrer_pila(ejecucion.ram, bp)
+    if not marcos and bp_profundo and bp_profundo != bp:
+        marcos = _recorrer_pila(ejecucion.ram, bp_profundo)
+
+    # Tabla DISPLAY (cuando el programa se compilo con modo_acceso='display')
+    display: List[Tuple[int, int]] = []
+    if SIMBOLO_DISPLAY in simbolos:
+        dir_disp = simbolos[SIMBOLO_DISPLAY]
+        for nivel in range(8):
+            val = _leer_palabra_segura(ejecucion.ram, dir_disp + 8 * nivel)
+            if val is not None and val != 0:
+                display.append((nivel, val))
+
+    # Estado del monticulo y bloques con color tricolor del GC
+    heap_activo = False
+    estado_heap: Dict[str, int] = {}
+    bloques: List[BloqueHeap] = []
+    invariantes: List[str] = []
+    if SIMBOLO_ESTADO_HEAP in simbolos:
+        dir_est = simbolos[SIMBOLO_ESTADO_HEAP]
+        est = leer_estado_heap(ejecucion.ram, dir_est)
+        if est.get("base", 0) != 0 and est.get("fin", 0) > est.get("base", 0):
+            heap_activo = True
+            estado_heap = est
+            bloques = leer_bloques_heap(ejecucion.ram, dir_est)
+            invariantes = verificar_invariantes(bloques, est["base"], est["fin"])
+
+    modo = modo_acceso or ("display" if SIMBOLO_DISPLAY in simbolos else "enlaces")
+    politica_est = (
+        "best-fit" if estado_heap.get("politica") == 1 else "first-fit"
+    ) if heap_activo else "first-fit"
+    politica = politica_heap or politica_est
+    tam = tam_heap if tam_heap is not None else (
+        (estado_heap["fin"] - estado_heap["base"]) if heap_activo else TAMANO_HEAP_DEFECTO
+    )
+
+    return ResumenRTE(
+        modo_acceso=modo,
+        politica_heap=politica,
+        tam_heap=tam,
+        sp=sp,
+        bp=bp,
+        sp_minimo=sp_min,
+        marcos_pila=marcos,
+        display=display,
+        heap_activo=heap_activo,
+        estado_heap=estado_heap,
+        bloques_heap=bloques,
+        invariantes_heap=invariantes,
+        salida_mmio=ejecucion.salida_mmio,
+        instrucciones=ejecucion.instrucciones_ejecutadas,
+        ciclos=ejecucion.ciclos,
+    )
+
+
 __all__ = [
+    "DIR_EJEMPLOS_RTE",
     "EJEMPLOS",
     "ETAPAS",
     "PATRONES",
@@ -491,13 +691,17 @@ __all__ = [
     "FilaListado",
     "FilaToken",
     "ListadoModulo",
+    "MarcoPila",
     "ResultadoCarga",
     "ResultadoPipeline",
+    "ResumenRTE",
     "arbol_anotado",
     "cargar",
     "compilar",
     "ejecutar",
+    "ejemplos_rte",
     "filas_mapa",
     "filas_reubicaciones",
     "filas_simbolos",
+    "inspeccionar_rte",
 ]

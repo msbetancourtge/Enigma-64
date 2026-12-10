@@ -1,0 +1,60 @@
+/* ============================================================================
+ * Proyecto Final Enigma-64 RTE (SPL v3) — Escenario 1
+ * Quicksort anidado (Aho, Lam, Sethi, Ullman, Fig. 7.11 d):
+ *   sort(a, n) contiene exchange(i, j) y quicksort(m, n_qs);
+ *   quicksort contiene partition(y, z).
+ *
+ * Permite comparar el costo de acceso a variables no locales entre:
+ *   --modo-acceso enlaces  (enlaces de acceso en [BP+16])
+ *   --modo-acceso display  (tabla DISPLAY[profundidad] en .bss)
+ * ============================================================================ */
+
+void sort(int a[], int n) {
+    int pivote = 0;
+
+    void exchange(int i, int j) {
+        int t = a[i];
+        a[i] = a[j];
+        a[j] = t;
+    }
+
+    void quicksort(int m, int n_qs) {
+        int i = m;
+
+        int partition(int y, int z) {
+            int v = a[z];
+            int k = y - 1;
+            int j;
+            for (j = y; j < z; j++) {
+                if (a[j] <= v) {
+                    k++;
+                    exchange(k, j);
+                }
+            }
+            exchange(k + 1, z);
+            pivote = k + 1;
+            return k + 1;
+        }
+
+        if (n_qs > m) {
+            i = partition(m, n_qs);
+            quicksort(m, i - 1);
+            quicksort(i + 1, n_qs);
+        }
+    }
+
+    quicksort(1, n);
+}
+
+int main() {
+    int a[10] = {0, 2, 3, 7, 6, 9, 8, 5, 1, 4};
+    int ok = 1;
+    int i;
+    sort(a, 9);
+    for (i = 1; i < 9; i++) {
+        if (a[i] > a[i + 1]) {
+            ok = 0;
+        }
+    }
+    return ok * 100 + a[1] * 10 + a[9];
+}

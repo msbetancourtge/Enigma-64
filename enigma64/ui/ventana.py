@@ -22,7 +22,14 @@ from typing import Optional
 
 from . import servicio
 from .tema import COMPUTADOR, EMPRESA, MARGEN, PALETA, aplicar_tema, mono, sans
-from .vistas import VistaCompilador, VistaEnlazador, VistaEnsamblador, VistaFuente, VistaPreprocesador
+from .vistas import (
+    VistaCompilador,
+    VistaEnlazador,
+    VistaEnsamblador,
+    VistaFuente,
+    VistaPreprocesador,
+    VistaRTE,
+)
 
 #: Pestanas en orden: (atributo de la vista, texto de la pestana).
 PESTANAS = (
@@ -31,6 +38,7 @@ PESTANAS = (
     ("compilador", "3 · Compilador"),
     ("ensamblador", "4 · Ensamblador"),
     ("enlazador", "5 · Enlazador-Cargador"),
+    ("rte", "6 · Entorno de Ejecucion"),
 )
 
 _COLOR_ESTADO = {"ok": PALETA["ok"], "error": PALETA["fallo"], "pendiente": PALETA["texto_debil"]}
@@ -50,6 +58,9 @@ class VentanaEnigma(tk.Tk):
         self.ruta: Optional[Path] = None
         self.resultado: Optional[servicio.ResultadoPipeline] = None
         self.direccion = tk.StringVar(value=f"0x{servicio.DIRECCION_BASE_CODIGO:08X}")
+        self.modo_acceso = tk.StringVar(value="enlaces")
+        self.politica_heap = tk.StringVar(value="first-fit")
+        self.tam_heap = tk.StringVar(value="16384")
 
         self._construir_cabecera()
         self.cuaderno = ttk.Notebook(self)
@@ -59,6 +70,14 @@ class VentanaEnigma(tk.Tk):
         self.compilador = VistaCompilador(self.cuaderno)
         self.ensamblador = VistaEnsamblador(self.cuaderno)
         self.enlazador = VistaEnlazador(self.cuaderno, self.direccion, self.enlazar_y_cargar, self.ejecutar)
+        self.rte = VistaRTE(
+            self.cuaderno,
+            self.modo_acceso,
+            self.politica_heap,
+            self.tam_heap,
+            self.compilar_y_ejecutar_rte,
+            self.elegir_escenario_rte,
+        )
         for atributo, texto in PESTANAS:
             self.cuaderno.add(getattr(self, atributo), text=texto)
         self._construir_barra_estado()
@@ -106,6 +125,13 @@ class VentanaEnigma(tk.Tk):
         self._cargar_archivo(ruta)
         self.fuente.ejemplo.set(nombre)
 
+    def elegir_escenario_rte(self, nombre: str) -> None:
+        escenarios = dict(servicio.ejemplos_rte())
+        if nombre in escenarios:
+            self._cargar_archivo(escenarios[nombre])
+            self.fuente.ejemplo.set("")
+            self.rte.escenario.set(nombre)
+
     def abrir(self) -> None:
         ruta = filedialog.askopenfilename(
             title="Abrir programa SPL", filetypes=[("Programas SPL", "*.spl"), ("Todos", "*.*")])
@@ -142,7 +168,18 @@ class VentanaEnigma(tk.Tk):
         self.config(cursor="watch")
         self.update_idletasks()
         try:
-            resultado = servicio.compilar(self.fuente.editor.obtener(), base, self.ruta)
+            tam_h = int(self.tam_heap.get().strip(), 0)
+        except ValueError:
+            tam_h = 16384
+        try:
+            resultado = servicio.compilar(
+                self.fuente.editor.obtener(),
+                base,
+                self.ruta,
+                modo_acceso=self.modo_acceso.get() or "enlaces",
+                politica_heap=self.politica_heap.get() or "first-fit",
+                tam_heap=tam_h,
+            )
             carga = None
             if resultado.ok:
                 try:
@@ -157,6 +194,7 @@ class VentanaEnigma(tk.Tk):
         self.compilador.mostrar(resultado)
         self.ensamblador.mostrar(resultado)
         self.enlazador.mostrar(resultado, carga)
+        self.rte.mostrar_compilacion(resultado)
         self._mostrar_etapas(resultado)
         if resultado.ok:
             self._estado(f"Compilado y enlazado en 0x{base:08X}.")
@@ -183,8 +221,28 @@ class VentanaEnigma(tk.Tk):
         finally:
             self.config(cursor="")
         self.enlazador.mostrar_ejecucion(ejecucion)
+        self.rte.mostrar_rte(servicio.inspeccionar_rte(ejecucion))
         self.cuaderno.select(self.enlazador)
         self._estado(f"Ejecucion terminada: R5 = {ejecucion.valor_retorno}.")
+
+    def compilar_y_ejecutar_rte(self) -> None:
+        resultado = self.compilar()
+        if resultado is None or not resultado.ok:
+            return
+        self.config(cursor="watch")
+        self._estado("Ejecutando escenario RTE en la CPU de Enigma-64...")
+        self.update_idletasks()
+        try:
+            ejecucion = servicio.ejecutar(resultado)
+        except Exception as exc:
+            messagebox.showerror("CPU", f"{type(exc).__name__}: {exc}")
+            return
+        finally:
+            self.config(cursor="")
+        self.enlazador.mostrar_ejecucion(ejecucion)
+        self.rte.mostrar_rte(servicio.inspeccionar_rte(ejecucion))
+        self.cuaderno.select(self.rte)
+        self._estado(f"RTE ejecutado: R5 = {ejecucion.valor_retorno}.")
 
     # -- estado -------------------------------------------------------------
 

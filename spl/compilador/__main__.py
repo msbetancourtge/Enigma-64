@@ -265,6 +265,8 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
     salida.write(
         f"; R5 (RV) = 0x{res_ej.r5_bits:016X} = {res_ej.valor_retorno}  ({comp.tipo_retorno})\n"
     )
+    if res_ej.salida_mmio:
+        salida.write(f"; MMIO (0xFF001010):\n{res_ej.salida_mmio}\n")
     for nombre, tipo_g, dir_abs, val_g in res_ej.globales_en_ram:
         salida.write(
             f";   RAM[0x{dir_abs:08X}] ({SIMBOLO_DATOS} 0x{comp.direccion_datos:08X} + {dir_abs - comp.direccion_datos}) "

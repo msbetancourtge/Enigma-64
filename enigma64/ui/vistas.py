@@ -16,13 +16,15 @@ from .servicio import (
     EJEMPLOS,
     ResultadoCarga,
     ResultadoPipeline,
+    ResumenRTE,
+    ejemplos_rte,
     filas_mapa,
     filas_reubicaciones,
     filas_simbolos,
 )
 from spl.compilador.generador import a_con_signo_64
 
-from .tema import COLORES_TEXTO, mono
+from .tema import COLORES_TEXTO, PALETA, mono
 
 #: Filas de traza que se muestran como maximo (la traza completa puede ser muy larga).
 MAX_FILAS_TRAZA = 30_000
@@ -471,6 +473,247 @@ class VistaEnlazador(ttk.Frame):
         self.cuaderno.select(4)
 
 
+# ---------------------------------------------------------------------------
+# 6 · Entorno de Ejecucion (RTE): Pila, Monticulo, GC tricolor y MMIO
+# ---------------------------------------------------------------------------
+
+_COLORES_GC_CANVAS = {
+    "libre": "#2B3242",
+    "blanco": "#E6E9F0",
+    "gris": "#8B95A8",
+    "negro": "#141824",
+}
+
+
+class VistaRTE(ttk.Frame):
+    """Panel del Entorno de Ejecucion: pila con enlaces, monticulo tricolor y MMIO."""
+
+    def __init__(
+        self,
+        maestro,
+        modo_acceso: tk.StringVar,
+        politica_heap: tk.StringVar,
+        tam_heap: tk.StringVar,
+        al_ejecutar_rte: Callable[[], None],
+        al_elegir_escenario: Callable[[str], None],
+    ) -> None:
+        super().__init__(maestro, padding=10)
+        self.modo_acceso = modo_acceso
+        self.politica_heap = politica_heap
+        self.tam_heap = tam_heap
+        self._ultimo_resumen: Optional[ResumenRTE] = None
+
+        barra = ttk.Frame(self)
+        barra.pack(fill="x", pady=(0, 8))
+        ttk.Label(barra, text="Escenario RTE:").pack(side="left", padx=(0, 4))
+        self.escenario = tk.StringVar()
+        nombres_rte = [n for n, _ in ejemplos_rte()]
+        self.combo_escenario = ttk.Combobox(
+            barra, textvariable=self.escenario, values=nombres_rte, state="readonly", width=28
+        )
+        self.combo_escenario.pack(side="left", padx=(0, 12))
+        self.combo_escenario.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: al_elegir_escenario(self.escenario.get()) if self.escenario.get() else None,
+        )
+
+        ttk.Label(barra, text="Acceso:").pack(side="left", padx=(0, 4))
+        ttk.Combobox(
+            barra, textvariable=modo_acceso, values=("enlaces", "display"), state="readonly", width=9
+        ).pack(side="left", padx=(0, 10))
+
+        ttk.Label(barra, text="Monticulo:").pack(side="left", padx=(0, 4))
+        ttk.Combobox(
+            barra, textvariable=politica_heap, values=("first-fit", "best-fit"), state="readonly", width=9
+        ).pack(side="left", padx=(0, 10))
+
+        ttk.Label(barra, text="Tamano (B):").pack(side="left", padx=(0, 4))
+        ttk.Combobox(
+            barra, textvariable=tam_heap, values=("16384", "32768", "65536"), state="readonly", width=7
+        ).pack(side="left", padx=(0, 12))
+
+        ttk.Button(barra, text="Compilar y ejecutar RTE", style="Acento.TButton",
+                   command=al_ejecutar_rte).pack(side="right")
+
+        self.resumen = ttk.Label(
+            self,
+            text="Seleccione un escenario RTE o pulse 'Compilar y ejecutar RTE' para inspeccionar pila, monticulo y MMIO.",
+            style="Tenue.TLabel",
+        )
+        self.resumen.pack(fill="x", pady=(0, 6))
+
+        self.cuaderno = ttk.Notebook(self)
+        self.cuaderno.pack(fill="both", expand=True)
+
+        # Subpestana 1: Pila de activaciones y DISPLAY
+        tab_pila = ttk.Frame(self.cuaderno, padding=6)
+        self.resumen_pila = ttk.Label(tab_pila, text="Sin ejecucion.", style="Tenue.TLabel")
+        self.resumen_pila.pack(fill="x", pady=(0, 6))
+        panel_pila = ttk.PanedWindow(tab_pila, orient="horizontal")
+        panel_pila.pack(fill="both", expand=True)
+        self.tabla_pila = Tabla(
+            panel_pila,
+            (
+                ("#", 48, "e"),
+                ("BP", 115, "e"),
+                ("Enlace control [BP+0]", 155, "e"),
+                ("Dir. retorno [BP+8]", 145, "e"),
+                ("Enlace acceso [BP+16]", 160, "e"),
+            ),
+            alto=12,
+        )
+        self.tabla_display = Tabla(
+            panel_pila,
+            (("Nivel", 64, "e"), ("DISPLAY[nivel] (BP)", 160, "e")),
+            alto=12,
+        )
+        panel_pila.add(self.tabla_pila, weight=3)
+        panel_pila.add(self.tabla_display, weight=1)
+        self.cuaderno.add(tab_pila, text="Pila y enlaces")
+
+        # Subpestana 2: Monticulo y GC tricolor
+        tab_heap = ttk.Frame(self.cuaderno, padding=6)
+        self.resumen_heap = ttk.Label(tab_heap, text="Monticulo inactivo o sin ejecucion.", style="Tenue.TLabel")
+        self.resumen_heap.pack(fill="x", pady=(0, 6))
+        self.canvas_heap = tk.Canvas(
+            tab_heap, height=44, bg=PALETA["noche"], highlightthickness=1,
+            highlightbackground=PALETA["borde"],
+        )
+        self.canvas_heap.pack(fill="x", pady=(0, 6))
+        self.canvas_heap.bind("<Configure>", lambda _e: self._dibujar_heap())
+        self.leyenda_heap = ttk.Label(
+            tab_heap,
+            text="Leyenda GC tricolor:  [Libre] gris oscuro  ·  [Blanco] claro  ·  [Gris] intermedio  ·  [Negro] oscuro con borde ambar",
+            style="Tenue.TLabel",
+        )
+        self.leyenda_heap.pack(fill="x", pady=(0, 6))
+        self.tabla_heap = Tabla(
+            tab_heap,
+            (
+                ("Cabecera", 110, "e"),
+                ("Payload", 110, "e"),
+                ("Tamano (B)", 96, "e"),
+                ("Estado", 90, "center"),
+                ("Color GC", 90, "center"),
+                ("Liberado", 84, "center"),
+                ("Pie", 80, "center"),
+            ),
+            alto=12,
+        )
+        self.tabla_heap.pack(fill="both", expand=True)
+        self.cuaderno.add(tab_heap, text="Monticulo y GC tricolor")
+
+        # Subpestana 3: Pantalla MMIO (0xFF001010)
+        tab_mmio = ttk.Frame(self.cuaderno, padding=6)
+        ttk.Label(
+            tab_mmio,
+            text="Salida capturada del puerto de pantalla MMIO (0xFF001010) y diagnosticos RT_ERROR:",
+            style="Tenue.TLabel",
+        ).pack(fill="x", pady=(0, 6))
+        self.consola_mmio = TextoMono(tab_mmio, alto=12, ajustar=True)
+        self.consola_mmio.pack(fill="both", expand=True)
+        self.cuaderno.add(tab_mmio, text="Consola MMIO (0xFF001010)")
+
+    def refrescar_escenarios(self) -> None:
+        self.combo_escenario.configure(values=[n for n, _ in ejemplos_rte()])
+
+    def mostrar_compilacion(self, resultado: ResultadoPipeline) -> None:
+        self._ultimo_resumen = None
+        if not resultado.ok:
+            self.resumen.configure(text="Programa con errores de compilacion; corrija antes de ejecutar el RTE.")
+            self.tabla_pila.fijar([])
+            self.tabla_display.fijar([])
+            self.tabla_heap.fijar([])
+            self.consola_mmio.fijar("(sin ejecucion)")
+            self._dibujar_heap()
+            return
+        self.resumen.configure(text=(
+            f"Compilado con acceso='{resultado.modo_acceso}', "
+            f"politica='{resultado.politica_heap}', heap={resultado.tam_heap} B. "
+            f"Pulse 'Compilar y ejecutar RTE' o 'Ejecutar en CPU'."
+        ))
+
+    def mostrar_rte(self, resumen: ResumenRTE) -> None:
+        self._ultimo_resumen = resumen
+        colores = resumen.conteo_colores
+        inv_txt = "OK" if not resumen.invariantes_heap else f"{len(resumen.invariantes_heap)} anomalias"
+        self.resumen.configure(text=(
+            f"acceso={resumen.modo_acceso}  ·  politica={resumen.politica_heap}  ·  "
+            f"{resumen.instrucciones} instr / {resumen.ciclos} ciclos  ·  "
+            f"SP=0x{resumen.sp:08X} (min 0x{resumen.sp_minimo:08X})  ·  "
+            f"GC[B:{colores['blanco']} G:{colores['gris']} N:{colores['negro']} L:{colores['libre']}]"
+        ))
+
+        self.resumen_pila.configure(text=(
+            f"SP final = 0x{resumen.sp:08X}  ·  BP final = 0x{resumen.bp:08X}  ·  "
+            f"SP minimo observado = 0x{resumen.sp_minimo:08X}  ·  "
+            f"Marcos inspeccionados: {len(resumen.marcos_pila)}"
+        ))
+        self.tabla_pila.fijar([
+            (
+                m.indice,
+                f"0x{m.bp:08X}",
+                f"0x{m.enlace_control:08X}",
+                f"0x{m.dir_retorno:08X}",
+                f"0x{m.enlace_acceso:08X}",
+            )
+            for m in resumen.marcos_pila
+        ])
+        self.tabla_display.fijar([(nivel, f"0x{bp:08X}") for nivel, bp in resumen.display])
+
+        if resumen.heap_activo:
+            est = resumen.estado_heap
+            self.resumen_heap.configure(text=(
+                f"Rango 0x{est['base']:08X} - 0x{est['fin']:08X} ({est['fin'] - est['base']} B)  ·  "
+                f"Bloques: {len(resumen.bloques_heap)}  ·  "
+                f"Colecciones GC: {est.get('n_gc', 0)}  ·  Invariantes: {inv_txt}"
+            ))
+        else:
+            self.resumen_heap.configure(text="Este programa no inicializo el monticulo dinamico (sin new/delete).")
+
+        self.tabla_heap.fijar([
+            (
+                f"0x{b.hdr:08X}",
+                f"0x{b.ptr:08X}",
+                b.tamano,
+                "ocupado" if b.ocupado else "libre",
+                b.nombre_color if b.ocupado else "-",
+                "si" if b.liberado else "no",
+                "ok" if b.pie_consistente else "corrupto",
+            )
+            for b in resumen.bloques_heap
+        ])
+        self._dibujar_heap()
+
+        if resumen.salida_mmio:
+            self.consola_mmio.fijar(resumen.salida_mmio)
+        else:
+            self.consola_mmio.fijar("(sin mensajes emitidos por el puerto MMIO 0xFF001010)")
+
+    def _dibujar_heap(self) -> None:
+        self.canvas_heap.delete("all")
+        ancho = max(self.canvas_heap.winfo_width(), 320)
+        alto = max(self.canvas_heap.winfo_height(), 44)
+        resumen = self._ultimo_resumen
+        if resumen is None or not resumen.heap_activo or not resumen.bloques_heap:
+            self.canvas_heap.create_text(
+                ancho // 2, alto // 2, text="Sin bloques en el monticulo",
+                fill=PALETA["texto_debil"], font=mono(9),
+            )
+            return
+        total = max(1, sum(b.tamano for b in resumen.bloques_heap))
+        x = 2.0
+        usable = max(1.0, float(ancho - 4))
+        for b in resumen.bloques_heap:
+            w = max(2.0, usable * (b.tamano / total))
+            clave = b.nombre_color if b.ocupado else "libre"
+            relleno = _COLORES_GC_CANVAS.get(clave, PALETA["noche"])
+            borde = PALETA["ambar"] if clave == "negro" else PALETA["borde"]
+            self.canvas_heap.create_rectangle(x, 4, min(ancho - 2, x + w), alto - 4,
+                                              fill=relleno, outline=borde, width=1)
+            x += w
+
+
 __all__ = [
     "Tabla",
     "TextoMono",
@@ -479,4 +722,5 @@ __all__ = [
     "VistaEnsamblador",
     "VistaFuente",
     "VistaPreprocesador",
+    "VistaRTE",
 ]

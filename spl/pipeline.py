@@ -23,12 +23,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from spl.compilador import CompiladorSPL, ResultadoCompilacion, ResultadoEjecucion
+from spl.compilador.rt_errores import TAMANO_HEAP_DEFECTO
 
 # Directorios canónicos del paquete SPL
 DIR_SPL: Path = Path(__file__).resolve().parent
 DIR_INCLUDE_DEFAULT: Path = DIR_SPL / "include"
 DIR_COMPILADOR_C: Path = DIR_SPL / "compilador"
 DIR_PROGRAMAS_TALLER02: Path = DIR_COMPILADOR_C / "programas_taller02"
+DIR_PROGRAMAS_PROYECTO: Path = DIR_COMPILADOR_C / "programas_proyecto"
 
 PROGRAMAS_TALLER02: Tuple[Tuple[int, str, str], ...] = (
     (1, "prog1_euclides.spl", "Programa 1 (Obligatorio): Algoritmo de Euclides MCD(a, b)"),
@@ -36,6 +38,13 @@ PROGRAMAS_TALLER02: Tuple[Tuple[int, str, str], ...] = (
     (3, "prog3_vectores_busqueda.spl", "Programa 3: Ordenamiento y Búsqueda Binaria sobre Arreglo 1D"),
     (4, "prog4_matrices_2d.spl", "Programa 4: Multiplicación de Matrices 2D Row-Major y Traza"),
     (5, "prog5_tda_registros.spl", "Programa 5: Tipos de Datos Abstractos (tda), Switch-Case y Float"),
+)
+
+PROGRAMAS_PROYECTO_RTE: Tuple[Tuple[int, str, str], ...] = (
+    (1, "esc1_quicksort_anidado.spl", "Escenario 1 (RTE): Quicksort Anidado (Aho Fig. 7.11 d)"),
+    (2, "esc2_fragmentacion_fit.spl", "Escenario 2 (RTE): Fragmentación del Montículo (first-fit vs best-fit)"),
+    (3, "esc3_basura_ciclos_gc.spl", "Escenario 3 (RTE): Basura con Ciclos y GC Marcar-y-Barrer Tricolor"),
+    (4, "esc4_errores_runtime.spl", "Escenario 4 (RTE): Errores en Tiempo de Ejecución con Línea por MMIO"),
 )
 
 
@@ -138,6 +147,8 @@ class ResultadoCompilacionPipeline:
                            f"  Instrucciones ejecutadas : {ej.instrucciones_ejecutadas}",
                            f"  Ciclos de reloj          : {ej.ciclos}",
                            f"  Retorno R5 (RV)          : {ej.valor_retorno!r} (0x{ej.r5_bits:016X})"]
+                if ej.salida_mmio:
+                    lineas.append(f"  Salida MMIO (0xFF001010) : {ej.salida_mmio}")
                 if ej.globales_en_ram:
                     lineas.append("  Globales en RAM:")
                     lineas += [f"    * {nom:<20} ({tipo:<5}) @ 0x{dir_abs:08X} = {val!r}"
@@ -179,9 +190,18 @@ class OrquestadorSPL:
         incluir_fpu: bool = False,
         max_instrucciones: int = 2_000_000,
         definiciones: Optional[Dict[str, Any]] = None,
+        modo_acceso: str = "enlaces",
+        politica_heap: str = "first-fit",
+        tam_heap: int = TAMANO_HEAP_DEFECTO,
     ) -> ResultadoCompilacionPipeline:
         """Etapas 1 a 4 sobre un archivo .spl (o un texto, con es_archivo=False)."""
-        compilador = CompiladorSPL(dirs_inclusion=self.dirs_inclusion, definiciones=definiciones)
+        compilador = CompiladorSPL(
+            dirs_inclusion=self.dirs_inclusion,
+            definiciones=definiciones,
+            modo_acceso=modo_acceso,
+            politica_heap=politica_heap,
+            tam_heap=tam_heap,
+        )
         opciones = dict(emitir_pre=emitir_pre, ruta_salida_pre=ruta_salida_pre,
                         ruta_salida_asm=ruta_salida_asm, incluir_fpu_en_binario=incluir_fpu)
         if es_archivo:
@@ -226,6 +246,58 @@ class OrquestadorSPL:
         return [
             self.ejecutar_programa_taller02(idx, paso_a_paso=paso_a_paso, ejecutar_cpu=ejecutar_cpu)
             for idx, _, _ in PROGRAMAS_TALLER02
+        ]
+
+    def ejecutar_escenario_rte(
+        self,
+        numero: int,
+        *,
+        modo_acceso: str = "enlaces",
+        politica_heap: str = "first-fit",
+        tam_heap: int = TAMANO_HEAP_DEFECTO,
+        definiciones: Optional[Dict[str, Any]] = None,
+        emitir_pre: bool = False,
+        ruta_salida_pre: Optional[Union[str, Path]] = None,
+        paso_a_paso: bool = False,
+        ejecutar_cpu: bool = True,
+    ) -> ResultadoCompilacionPipeline:
+        """Uno de los 4 escenarios del Proyecto Final RTE (1..4) por las 4 etapas."""
+        for idx, archivo, descripcion in PROGRAMAS_PROYECTO_RTE:
+            if idx == numero:
+                return self.compilar_y_ejecutar_spl(
+                    DIR_PROGRAMAS_PROYECTO / archivo,
+                    nombre=descripcion,
+                    emitir_pre=emitir_pre,
+                    ruta_salida_pre=ruta_salida_pre,
+                    ejecutar_cpu=ejecutar_cpu,
+                    paso_a_paso=paso_a_paso,
+                    definiciones=definiciones,
+                    modo_acceso=modo_acceso,
+                    politica_heap=politica_heap,
+                    tam_heap=tam_heap,
+                )
+        raise ValueError(f"Número de escenario RTE inválido: {numero}. Use 1..4.")
+
+    def ejecutar_todos_escenarios_rte(
+        self,
+        *,
+        modo_acceso: str = "enlaces",
+        politica_heap: str = "first-fit",
+        tam_heap: int = TAMANO_HEAP_DEFECTO,
+        paso_a_paso: bool = False,
+        ejecutar_cpu: bool = True,
+    ) -> List[ResultadoCompilacionPipeline]:
+        """Los 4 escenarios del Proyecto Final RTE, en orden."""
+        return [
+            self.ejecutar_escenario_rte(
+                idx,
+                modo_acceso=modo_acceso,
+                politica_heap=politica_heap,
+                tam_heap=tam_heap,
+                paso_a_paso=paso_a_paso,
+                ejecutar_cpu=ejecutar_cpu,
+            )
+            for idx, _, _ in PROGRAMAS_PROYECTO_RTE
         ]
 
 

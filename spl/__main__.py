@@ -23,6 +23,7 @@ import argparse
 import sys
 from typing import Dict, List, Optional
 
+from spl.compilador.rt_errores import POLITICAS_HEAP, TAMANO_HEAP_DEFECTO
 from spl.pipeline import OrquestadorSPL, verificar_modulo_c_tablas
 
 
@@ -39,6 +40,30 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         choices=["1", "2", "3", "4", "5", "todos"],
         default=None,
         help="Programa del Taller # 02 que se corre por las 4 etapas (1..5 o todos).",
+    )
+    parser.add_argument(
+        "--rte",
+        choices=["1", "2", "3", "4", "todos"],
+        default=None,
+        help="Escenario del Proyecto Final RTE que se corre por las 4 etapas (1..4 o todos).",
+    )
+    parser.add_argument(
+        "--modo-acceso",
+        choices=["enlaces", "display"],
+        default="enlaces",
+        help="Modo de acceso a variables no locales en funciones anidadas.",
+    )
+    parser.add_argument(
+        "--politica-heap",
+        choices=list(POLITICAS_HEAP),
+        default="first-fit",
+        help="Política de asignación del montículo dinámico.",
+    )
+    parser.add_argument(
+        "--tam-heap",
+        type=int,
+        default=TAMANO_HEAP_DEFECTO,
+        help=f"Tamaño del montículo dinámico en bytes (por defecto {TAMANO_HEAP_DEFECTO}).",
     )
     parser.add_argument(
         "--spl",
@@ -97,11 +122,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if ok_c else 1
 
     orquestador = OrquestadorSPL(dirs_inclusion=args.dirs_inclusion)
+    defs = _parsear_definiciones(args.definiciones_raw)
     if args.ruta_spl:
         resultados = [orquestador.compilar_y_ejecutar_spl(
-            args.ruta_spl, nombre=args.ruta_spl, emitir_pre=args.emitir_pre,
-            definiciones=_parsear_definiciones(args.definiciones_raw),
+            args.ruta_spl,
+            nombre=args.ruta_spl,
+            emitir_pre=args.emitir_pre,
+            definiciones=defs,
+            modo_acceso=args.modo_acceso,
+            politica_heap=args.politica_heap,
+            tam_heap=args.tam_heap,
         )]
+    elif args.rte is not None:
+        if args.rte == "todos":
+            resultados = orquestador.ejecutar_todos_escenarios_rte(
+                modo_acceso=args.modo_acceso,
+                politica_heap=args.politica_heap,
+                tam_heap=args.tam_heap,
+            )
+        else:
+            resultados = [orquestador.ejecutar_escenario_rte(
+                int(args.rte),
+                modo_acceso=args.modo_acceso,
+                politica_heap=args.politica_heap,
+                tam_heap=args.tam_heap,
+                definiciones=defs,
+                emitir_pre=args.emitir_pre,
+            )]
     elif args.taller02 in (None, "todos"):
         resultados = orquestador.ejecutar_todos_programas_taller02(paso_a_paso=True)
     else:

@@ -162,7 +162,7 @@ def ventana():
 def test_la_ventana_tiene_solo_las_pestanas_de_la_cadena(ventana):
     pestanas = [ventana.cuaderno.tab(i, "text") for i in range(ventana.cuaderno.index("end"))]
     assert pestanas == ["1 · Codigo fuente", "2 · Preprocesador", "3 · Compilador",
-                        "4 · Ensamblador", "5 · Enlazador-Cargador"]
+                        "4 · Ensamblador", "5 · Enlazador-Cargador", "6 · Entorno de Ejecucion"]
     internas = ventana.compilador.cuaderno
     assert [internas.tab(i, "text") for i in range(internas.index("end"))] == [
         "a. Lexico", "b. Sintactico", "c. Semantico", "d. Ensamblador generado"]

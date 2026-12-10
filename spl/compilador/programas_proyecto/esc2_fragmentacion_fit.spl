@@ -1,0 +1,44 @@
+/* ============================================================================
+ * Proyecto Final Enigma-64 RTE (SPL v3) — Escenario 2
+ * Fragmentacion del monticulo dinamico: first-fit vs best-fit.
+ *
+ * Patron de asignacion y liberacion alternada:
+ *   1. Reserva A (128 B), B (32 B), C (64 B), D (32 B), E (128 B).
+ *   2. Libera A (hueco grande de 128 B) y C (hueco exacto de 64 B),
+ *      manteniendo B, D y E vivos para impedir la fusion inmediata.
+ *   3. Reserva F (64 B):
+ *      - first-fit divide el hueco A (128 B) y deja C libre.
+ *      - best-fit elige el hueco exacto C (64 B) y preserva A intacto.
+ *   4. Reserva G (128 B):
+ *      - best-fit reutiliza directamente el hueco A (0 crecimiento extra).
+ *      - first-fit debe tomar memoria fresca al final del monticulo.
+ * ============================================================================ */
+
+struct Bloque128 { int d[16]; };
+struct Bloque64  { int d[8];  };
+struct Bloque32  { int d[4];  };
+
+int main() {
+    ref Bloque128 a = new Bloque128;
+    ref Bloque32  b = new Bloque32;
+    ref Bloque64  c = new Bloque64;
+    ref Bloque32  d = new Bloque32;
+    ref Bloque128 e = new Bloque128;
+
+    a->d[0] = 10;
+    b->d[0] = 20;
+    c->d[0] = 30;
+    d->d[0] = 40;
+    e->d[0] = 50;
+
+    delete a;
+    delete c;
+
+    ref Bloque64  f = new Bloque64;
+    ref Bloque128 g = new Bloque128;
+
+    f->d[0] = 100;
+    g->d[0] = 200;
+
+    return f->d[0] + g->d[0] + b->d[0] + d->d[0] + e->d[0];
+}

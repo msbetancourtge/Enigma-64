@@ -20,6 +20,7 @@ from enigma64 import (
     BancoRegistros,
     BinarioEnigma,
     CargadorEnigma,
+    Perifericos,
     RAMMemory,
 )
 from enigma64.cargador import _formatear_imagen_binaria_bits
@@ -200,6 +201,8 @@ class ResultadoEjecucion:
     volcado_binario_ram: str
     traza: List[PasoEjecucionCPU] = field(default_factory=list)
     globales_en_ram: List[Tuple[str, str, int, Any]] = field(default_factory=list)
+    salida_mmio: str = ""
+    perifericos: Optional[Perifericos] = None
 
     def resumir_traza(self, incluir_fpu: bool = False) -> List[PasoEjecucionCPU]:
         return list(self.traza) if incluir_fpu else [p for p in self.traza if not p.en_fpu]
@@ -512,18 +515,25 @@ class CompiladorSPL:
         banco: Optional[BancoRegistros] = None,
         cargador: Optional[CargadorEnigma] = None,
         cpu: Optional[CPU] = None,
+        perifericos: Optional[Perifericos] = None,
     ) -> ResultadoEjecucion:
         """
         Carga la imagen enlazada en RAM mediante CargadorEnigma y la ejecuta en
         la CPU Enigma-64, devolviendo el volcado binario real desde RAM, la traza
-        paso a paso y los valores finales de registros y memoria global.
+        paso a paso, la salida de pantalla MMIO (0xFF001010) y los valores
+        finales de registros y memoria global.
         """
         if not comp.ok or comp.binario_e64 is None:
             raise ErrorGeneracion("no se puede ejecutar una compilacion con errores")
 
         ram_hw = ram if ram is not None else RAMMemory()
         banco_hw = banco if banco is not None else BancoRegistros()
-        cpu_hw = cpu if cpu is not None else CPU(ram=ram_hw, banco=banco_hw)
+        if cpu is not None:
+            cpu_hw = cpu
+            perif_hw = perifericos if perifericos is not None else getattr(cpu_hw, "perifericos", None)
+        else:
+            perif_hw = perifericos if perifericos is not None else Perifericos()
+            cpu_hw = CPU(ram=ram_hw, banco=banco_hw, perifericos=perif_hw)
         cargador_hw = cargador if cargador is not None else CargadorEnigma(
             ram=ram_hw, banco=banco_hw, cpu=cpu_hw
         )
@@ -612,6 +622,10 @@ class CompiladorSPL:
                 val_interp = None if dato is None else interpretar_valor(str(g.tipo), dato)
                 globales_ram.append((g.nombre, str(g.tipo), dir_abs, val_interp))
 
+        salida_mmio = ""
+        if perif_hw is not None and getattr(perif_hw, "pantalla", None) is not None:
+            salida_mmio = perif_hw.pantalla.obtener_texto().strip()
+
         return ResultadoEjecucion(
             compilacion=comp,
             valor_retorno=valor_ret,
@@ -626,6 +640,8 @@ class CompiladorSPL:
             volcado_binario_ram=volcado_ram,
             traza=traza,
             globales_en_ram=globales_ram,
+            salida_mmio=salida_mmio,
+            perifericos=perif_hw,
         )
 
 
