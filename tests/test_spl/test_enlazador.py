@@ -1,23 +1,26 @@
 """
-Suite de Pruebas del Enlazador (modulos objeto reubicables .obj) - Enigma-64.
+Suite de Pruebas del Enlazador (modulos objeto reubicables) - Enigma-64.
 
 Verifica:
-  1. Reconocimiento de la cabecera y de los encabezados de seccion.
+  1. Secciones del modulo objeto.
   2. Extraccion de las tablas de exportacion e importacion.
   3. Interpretacion de las marcas de reubicacion.
-  4. Rechazo de archivos .obj mal formados o incoherentes (ObjetoInvalido).
+  4. Rechazo de modulos incoherentes (ObjetoInvalido) y de archivos binarios.
   5. Formulas de reubicacion y deteccion de desbordamientos.
   6. Enlace: ubicacion de secciones, ESTAB, resolucion e imagen parchada.
   7. Enlace + carga + ejecucion en la CPU oficial en varias direcciones base.
   8. Integracion con CargadorEnigma.cargar_archivo y la linea de comandos.
 
-Los archivos .obj de entrada los arma tests/test_spl/objetos_prueba.py: el
-enlazador solo lee modulos objeto y no tiene escritor.
+Los modulos llegan en memoria o en texto (.tobj); no hay formato binario. Los
+.tobj de prueba los arma tests/test_spl/objetos_prueba.py: el enlazador no
+escribe archivos.
 
 Autor: Integrante 3 Michael Stiven Betancourt Gelves - Enlazador-Cargador
 """
 
 import contextlib
+import copy
+import dataclasses
 import io
 import os
 import struct
@@ -30,7 +33,6 @@ from enigma64 import (
     MASK64,
     USER_MEM_START,
     BancoRegistros,
-    BinarioEnigma,
     CargadorEnigma,
     DireccionInvalida,
     ErrorCargador,
@@ -54,11 +56,6 @@ from spl.enlazador import (
     SECCION_VACIA,
     SIMBOLO_DATO,
     SIMBOLO_FUNCION,
-    TAM_CABECERA_OBJ,
-    TAM_REUBICACION,
-    TAM_SECCION,
-    TAM_SIMBOLO,
-    VERSION_OBJETO,
     CLASE_CODIGO,
     CLASE_DATOS,
     CLASE_RESERVA,
@@ -82,6 +79,8 @@ from spl.enlazador.ejemplos import (
     CODIGO_ERROR,
     CODIGO_LIBMAT,
     CODIGO_PRINCIPAL,
+    RUTA_LIBMAT,
+    RUTA_PRINCIPAL,
     VALOR_A,
     VALOR_B,
     construir_modulo_libmat,
@@ -98,8 +97,8 @@ from enigma64.fpu import (
 )
 from enigma64.programas import BYTES_EUCLIDES
 
-# El enlazador solo lee modulos objeto: los .obj de prueba los arma objetos_prueba
-from .objetos_prueba import empaquetar_obj, guardar_obj
+# El enlazador no escribe archivos: los .tobj de prueba los arma objetos_prueba
+from .objetos_prueba import guardar_tobj
 
 # Mismo programa que CODIGO_PRINCIPAL escrito para el ensamblador oficial; los
 # operandos reubicables van en un valor que deja el campo en cero.
@@ -248,12 +247,6 @@ def _modulo_duplicador() -> ModuloObjeto:
     )
 
 
-def _parchear(datos: bytes, offset: int, formato: str, valor) -> bytes:
-    copia = bytearray(datos)
-    struct.pack_into(formato, copia, offset, valor)
-    return bytes(copia)
-
-
 def _extender_signo_16(valor: int) -> int:
     return valor - 0x10000 if valor & 0x8000 else valor
 
@@ -263,29 +256,19 @@ def _leer64(ram: RAMMemory, direccion: int) -> int:
     return valor
 
 
-class TestCabeceraYSecciones(unittest.TestCase):
-    """Reconocimiento de la cabecera del archivo y de los encabezados de seccion."""
+class TestSecciones(unittest.TestCase):
+    """Secciones del modulo objeto: tipo, permisos, alineacion, tamano y contenido."""
 
     def setUp(self) -> None:
-        self.original = construir_modulo_principal()
-        self.datos = empaquetar_obj(self.original)
-        self.modulo = ModuloObjeto.deserializar(self.datos)
+        self.modulo = construir_modulo_principal()
 
-    def test_cabecera_reconocida(self) -> None:
-        cab = self.modulo.cabecera
-        self.assertTrue(self.datos.startswith(b"EOBJ"))
-        self.assertEqual(cab.version, VERSION_OBJETO)
-        self.assertEqual(cab.maquina, 0xE064)
-        self.assertEqual(cab.tamano_archivo, len(self.datos))
-        self.assertEqual((cab.num_secciones, cab.num_simbolos, cab.num_reubicaciones), (3, 9, 6))
-        # Disposicion: cabecera, encabezados, contenidos BITS, simbolos, marcas, cadenas
-        self.assertEqual(cab.off_secciones, TAM_CABECERA_OBJ)
-        self.assertEqual(cab.off_simbolos, TAM_CABECERA_OBJ + 3 * TAM_SECCION + 57 + 32)
-        self.assertEqual(cab.off_reubicaciones, cab.off_simbolos + 9 * TAM_SIMBOLO)
-        self.assertEqual(cab.off_cadenas, cab.off_reubicaciones + 6 * TAM_REUBICACION)
-        self.assertEqual(cab.off_cadenas + cab.tam_cadenas, len(self.datos))
+    def test_nombre_entrada_y_tamanos(self) -> None:
         self.assertEqual(self.modulo.nombre, "principal")
         self.assertEqual(self.modulo.entrada, (0, 0))
+        self.assertEqual(
+            (len(self.modulo.secciones), len(self.modulo.simbolos), len(self.modulo.reubicaciones)),
+            (3, 9, 6),
+        )
 
     def test_encabezados_de_seccion(self) -> None:
         resumen = [
@@ -298,15 +281,13 @@ class TestCabeceraYSecciones(unittest.TestCase):
             (".bss", SECCION_VACIA, "RW-", 8, 16, CLASE_RESERVA),
         ])
 
-    def test_contenido_de_seccion_ubicado_en_el_archivo(self) -> None:
+    def test_contenido_de_las_secciones(self) -> None:
         texto, datos, bss = self.modulo.secciones
-        self.assertEqual(texto.offset_archivo, TAM_CABECERA_OBJ + 3 * TAM_SECCION)
-        self.assertEqual(self.datos[texto.offset_archivo:][:57], CODIGO_PRINCIPAL)
-        self.assertEqual(datos.offset_archivo, texto.offset_archivo + 57)
         self.assertEqual(texto.contenido, CODIGO_PRINCIPAL)
-        # .bss solo declara su tamano: no tiene bytes en el archivo
-        self.assertIsNone(bss.offset_archivo)
+        self.assertEqual(len(datos.contenido), 32)
+        # .bss solo declara su tamano: no tiene contenido
         self.assertEqual(bss.contenido, b"")
+        self.assertEqual(bss.tamano, 16)
 
     def test_fabricas_de_seccion(self) -> None:
         self.assertEqual(SeccionObjeto.texto(b"\x00").permisos, PERM_LECTURA | PERM_EJECUCION)
@@ -320,7 +301,7 @@ class TestTablasDeSimbolos(unittest.TestCase):
     """Extraccion de las tablas de exportacion e importacion."""
 
     def setUp(self) -> None:
-        self.modulo = ModuloObjeto.deserializar(empaquetar_obj(construir_modulo_principal()))
+        self.modulo = construir_modulo_principal()
 
     def test_tabla_de_exportaciones(self) -> None:
         exportaciones = [
@@ -363,7 +344,7 @@ class TestMarcasDeReubicacion(unittest.TestCase):
 
     def setUp(self) -> None:
         self.original = construir_modulo_principal()
-        self.modulo = ModuloObjeto.deserializar(empaquetar_obj(self.original))
+        self.modulo = construir_modulo_principal()
 
     def test_marcas_interpretadas(self) -> None:
         self.assertEqual(self.modulo.reubicaciones, self.original.reubicaciones)
@@ -404,60 +385,60 @@ class TestMarcasDeReubicacion(unittest.TestCase):
         self.assertEqual(MarcaReubicacion(0, 0, 0x77, 0).ancho, 0)
 
 
-class TestLecturaDeArchivos(unittest.TestCase):
-    """Lectura del formato binario, archivos en disco e informe legible."""
+class TestLecturaDeModulos(unittest.TestCase):
+    """Modulos en memoria y en texto (.tobj); no hay formato binario ni escritores."""
 
-    def test_el_enlazador_no_escribe_modulos_objeto(self) -> None:
-        # Decision del Taller 02: el Enlazador-Cargador lee .obj/.tobj y solo escribe el .e64
+    def test_el_enlazador_no_escribe_ni_lee_formatos_binarios(self) -> None:
+        # Taller 02: sin serializacion; el codigo binario se muestra en texto (0 y 1)
+        import spl.enlazador as enlazador
         import spl.enlazador.ejemplos as ejemplos
         import spl.enlazador.texto as texto
-        for metodo in ("serializar", "guardar", "a_texto", "guardar_texto"):
+        for metodo in ("serializar", "guardar", "a_texto", "guardar_texto", "deserializar"):
             self.assertFalse(hasattr(ModuloObjeto, metodo), metodo)
         self.assertFalse(hasattr(ejemplos, "exportar_ejemplos"))
         self.assertFalse(hasattr(texto, "escribir_objeto_texto"))
+        self.assertFalse(hasattr(enlazador, "CabeceraObjeto"))
 
-    def test_lector_reconstruye_el_modulo(self) -> None:
+    def test_un_archivo_que_no_es_tobj_se_rechaza(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ruta = os.path.join(tmp, "modulo.obj")
+            with open(ruta, "wb") as f:
+                f.write(b"EOBJ" + bytes(60))
+            with self.assertRaises(ObjetoInvalido) as ctx:
+                analizar_objeto(ruta)
+        self.assertIn("no hay formato binario", str(ctx.exception))
+
+    def test_escritor_de_prueba_es_fiel_al_lector(self) -> None:
         for construir in (construir_modulo_principal, construir_modulo_libmat, _modulo_duplicador):
-            with self.subTest(modulo=construir.__name__):
+            with self.subTest(modulo=construir.__name__), tempfile.TemporaryDirectory() as tmp:
                 original = construir()
-                datos = empaquetar_obj(original)
-                leido = ModuloObjeto.deserializar(datos)
-                self.assertEqual(leido, original)
-                self.assertEqual(empaquetar_obj(leido), datos)
-
-    def test_nombres_utf8(self) -> None:
-        modulo = ModuloObjeto(
-            "módulo_ñ",
-            [SeccionObjeto.texto(b"\x00")],
-            [SimboloObjeto.exportado("cálculo", 0, 0)],
-        )
-        leido = ModuloObjeto.deserializar(empaquetar_obj(modulo))
-        self.assertEqual(leido.nombre, "módulo_ñ")
-        self.assertEqual(leido.exportaciones[0].nombre, "cálculo")
+                ruta = os.path.join(tmp, f"{original.nombre}.tobj")
+                guardar_tobj(original, ruta)
+                self.assertEqual(analizar_objeto(ruta), original)
 
     def test_desde_archivo_usa_el_nombre_del_archivo_si_falta(self) -> None:
         modulo = ModuloObjeto("", [SeccionObjeto.texto(b"\x00")])
         with tempfile.TemporaryDirectory() as tmp:
-            ruta = os.path.join(tmp, "anonimo.obj")
-            guardar_obj(modulo, ruta)
+            ruta = os.path.join(tmp, "anonimo.tobj")
+            guardar_tobj(modulo, ruta)
             self.assertEqual(analizar_objeto(ruta).nombre, "anonimo")
 
-    def test_analizar_objeto_acepta_modulo_bytes_y_ruta(self) -> None:
+    def test_analizar_objeto_acepta_modulo_y_ruta(self) -> None:
         modulo = construir_modulo_libmat()
         self.assertIs(analizar_objeto(modulo), modulo)
-        self.assertEqual(analizar_objeto(empaquetar_obj(modulo)), modulo)
-        self.assertEqual(analizar_objeto(bytearray(empaquetar_obj(modulo))), modulo)
+        self.assertEqual(analizar_objeto(RUTA_LIBMAT), modulo)
 
     def test_informe_textual(self) -> None:
-        informe = ModuloObjeto.deserializar(empaquetar_obj(construir_modulo_principal())).informe()
+        informe = construir_modulo_principal().informe()
         for fragmento in (
-            "Modulo objeto 'principal'", "Formato EOBJ v1", "Punto de entrada: .text+0x0000",
-            "Encabezados de seccion", ".bss    VACIA  RESERVA", "Tabla de exportaciones (3)",
+            "Modulo objeto 'principal'", "Punto de entrada: .text+0x0000",
+            "Secciones", ".bss    VACIA  RESERVA", "Tabla de exportaciones (3)",
             "Tabla de importaciones (2)", ".text+0x0015 ABS32", "Simbolos locales (4)",
             "Marcas de reubicacion (6)", "IMPORTADO",
         ):
             self.assertIn(fragmento, informe)
-        # Un modulo construido en memoria no tiene offsets de archivo que mostrar
+        self.assertNotIn("EOBJ", informe)
+        # libmat no importa nada: su tabla de importaciones sale vacia
         self.assertIn("(vacia)", construir_modulo_libmat().informe())
 
     def test_ejemplos_coinciden_con_el_ensamblador_oficial(self) -> None:
@@ -466,20 +447,7 @@ class TestLecturaDeArchivos(unittest.TestCase):
 
 
 class TestObjetoInvalido(unittest.TestCase):
-    """El analizador rechaza archivos corruptos con un mensaje que dice que fallo."""
-
-    def setUp(self) -> None:
-        self.datos = empaquetar_obj(construir_modulo_principal())
-        self.cab = ModuloObjeto.deserializar(self.datos).cabecera
-
-    def _seccion(self, indice: int, campo: int) -> int:
-        return self.cab.off_secciones + indice * TAM_SECCION + campo
-
-    def _simbolo(self, indice: int, campo: int) -> int:
-        return self.cab.off_simbolos + indice * TAM_SIMBOLO + campo
-
-    def _marca(self, indice: int, campo: int) -> int:
-        return self.cab.off_reubicaciones + indice * TAM_REUBICACION + campo
+    """El analizador rechaza modulos incoherentes con un mensaje que dice que fallo."""
 
     def test_jerarquia_de_excepciones(self) -> None:
         self.assertTrue(issubclass(ObjetoInvalido, ErrorEnlazador))
@@ -488,52 +456,63 @@ class TestObjetoInvalido(unittest.TestCase):
         for error in (SimboloNoDefinido, SimboloDuplicado, DesbordamientoReubicacion):
             self.assertTrue(issubclass(error, ErrorEnlazador))
 
-    def test_archivos_corruptos(self) -> None:
-        d = self.datos
-        nombre_text = struct.unpack_from(">I", d, self._seccion(0, 0))[0]
-        nombre_main = struct.unpack_from(">I", d, self._simbolo(0, 0))[0]
+    def test_reglas_de_coherencia(self) -> None:
+        """Cada regla de validar() sobre una variante del modulo principal."""
+        base = construir_modulo_principal()
+        i_main, i_sumar = base.indice_simbolo("main"), base.indice_simbolo("sumar")
+
+        def variante(secciones=None, simbolos=None, marcas=None, entrada=(0, 0)):
+            return ModuloObjeto(
+                base.nombre,
+                [copy.deepcopy(s) for s in base.secciones] if secciones is None else secciones,
+                list(base.simbolos) if simbolos is None else simbolos,
+                list(base.reubicaciones) if marcas is None else marcas,
+                entrada,
+            )
+
+        def con_seccion(indice, **cambios):
+            secciones = [copy.deepcopy(s) for s in base.secciones]
+            secciones[indice] = dataclasses.replace(secciones[indice], **cambios)
+            return variante(secciones=secciones)
+
+        def con_simbolo(indice, **cambios):
+            simbolos = list(base.simbolos)
+            simbolos[indice] = dataclasses.replace(simbolos[indice], **cambios)
+            return variante(simbolos=simbolos)
+
+        def con_marca(indice, **cambios):
+            marcas = list(base.reubicaciones)
+            marcas[indice] = dataclasses.replace(marcas[indice], **cambios)
+            return variante(marcas=marcas)
+
         casos = {
-            "firma magica": b"ENIG" + d[4:],
-            "version": _parchear(d, 4, ">H", 2),
-            "maquina": _parchear(d, 6, ">H", 0x8086),
-            "banderas desconocidas": _parchear(d, 8, ">H", 0x8001),
-            "cabecera truncada": d[:TAM_CABECERA_OBJ - 1],
-            "tabla de secciones fuera": _parchear(d, 20, ">I", 1000),
-            "tabla de simbolos fuera": _parchear(d, 32, ">I", len(d)),
-            "tabla de marcas fuera": _parchear(d, 36, ">I", 10 ** 6),
-            "tabla de cadenas fuera": _parchear(d, 44, ">I", 10_000),
-            "contenido de seccion fuera": _parchear(d, self._seccion(0, 12), ">I", 10_000),
-            "nombre fuera de cadenas": _parchear(d, self._seccion(0, 0), ">I", 10_000),
-            "nombre sin NUL": d[:-1] + b"X",
-            "nombre no UTF-8": _parchear(d, self.cab.off_cadenas + 1, ">B", 0xFF),
-            "tipo de seccion": _parchear(d, self._seccion(0, 4), ">H", 7),
-            "VACIA con offset": _parchear(d, self._seccion(2, 16), ">I", 4),
-            "alineacion no potencia de 2": _parchear(d, self._seccion(1, 8), ">I", 6),
-            "alineacion cero": _parchear(d, self._seccion(1, 8), ">I", 0),
-            "alineacion mayor que pagina": _parchear(d, self._seccion(1, 8), ">I", 8192),
-            "permisos desconocidos": _parchear(d, self._seccion(0, 6), ">H", 0x10),
-            "seccion duplicada": _parchear(d, self._seccion(1, 0), ">I", nombre_text),
-            "simbolo en seccion inexistente": _parchear(d, self._simbolo(0, 4), ">H", 9),
-            "simbolo fuera de su seccion": _parchear(d, self._simbolo(0, 8), ">I", 58),
-            "importado LOCAL": _parchear(d, self._simbolo(7, 6), ">B", 0),
-            "simbolo duplicado": _parchear(d, self._simbolo(1, 0), ">I", nombre_main),
-            "ligadura desconocida": _parchear(d, self._simbolo(0, 6), ">B", 5),
-            "tipo de simbolo desconocido": _parchear(d, self._simbolo(0, 7), ">B", 9),
-            "marca en seccion inexistente": _parchear(d, self._marca(0, 0), ">H", 5),
-            "marca en seccion VACIA": _parchear(d, self._marca(0, 0), ">H", 2),
-            "campo fuera de la seccion": _parchear(d, self._marca(4, 4), ">I", 55),
-            "tipo de marca desconocido": _parchear(d, self._marca(0, 2), ">B", 99),
-            "byte reservado": _parchear(d, self._marca(0, 3), ">B", 1),
-            "simbolo de marca inexistente": _parchear(d, self._marca(0, 8), ">I", 100),
-            "marcas solapadas": _parchear(d, self._marca(1, 4), ">I", 0x03),
-            "entrada fuera de la seccion": _parchear(d, 12, ">I", 57),
-            "entrada en seccion inexistente": _parchear(d, 10, ">H", 9),
-            "entrada en seccion no ejecutable": _parchear(d, 10, ">H", 1),
+            "tipo de seccion": con_seccion(0, tipo=7),
+            "alineacion no potencia de 2": con_seccion(1, alineacion=6),
+            "alineacion cero": con_seccion(1, alineacion=0),
+            "alineacion mayor que pagina": con_seccion(1, alineacion=8192),
+            "permisos desconocidos": con_seccion(0, permisos=0x10),
+            "seccion duplicada": con_seccion(1, nombre=".text"),
+            "simbolo en seccion inexistente": con_simbolo(i_main, seccion=9),
+            "simbolo fuera de su seccion": con_simbolo(i_main, valor=58),
+            "importado LOCAL": con_simbolo(i_sumar, ligadura=0),
+            "simbolo duplicado": con_simbolo(1, nombre="main"),
+            "ligadura desconocida": con_simbolo(i_main, ligadura=5),
+            "tipo de simbolo desconocido": con_simbolo(i_main, tipo=9),
+            "marca en seccion inexistente": con_marca(0, seccion=5),
+            "marca en seccion VACIA": con_marca(0, seccion=2),
+            "campo fuera de la seccion": con_marca(4, offset=55),
+            "tipo de marca desconocido": con_marca(0, tipo=99),
+            "simbolo de marca inexistente": con_marca(0, simbolo=100),
+            "marcas solapadas": con_marca(1, offset=0x03),
+            "entrada fuera de la seccion": variante(entrada=(0, 57)),
+            "entrada en seccion inexistente": variante(entrada=(9, 0)),
+            "entrada en seccion no ejecutable": variante(entrada=(1, 0)),
         }
-        for descripcion, corrupto in casos.items():
+        self.assertIsNone(variante().validar())  # la base es valida
+        for descripcion, modulo in casos.items():
             with self.subTest(caso=descripcion):
                 with self.assertRaises(ObjetoInvalido):
-                    ModuloObjeto.deserializar(corrupto)
+                    modulo.validar()
 
     def test_modelo_incoherente_se_rechaza_antes_de_enlazar(self) -> None:
         texto = SeccionObjeto.texto(b"\x00\x00\x00\x00")
@@ -668,10 +647,10 @@ class TestEnlazador(unittest.TestCase):
         self.assertEqual(binario.entry_point, 0x00200000)
 
     def test_enlazar_no_modifica_los_modulos(self) -> None:
-        antes = (empaquetar_obj(self.principal), empaquetar_obj(self.libmat))
+        antes = copy.deepcopy((self.principal, self.libmat))
         enlazador = EnlazadorEnigma([self.principal, self.libmat])
         otro = enlazador.enlazar(0x00400000)
-        self.assertEqual((empaquetar_obj(self.principal), empaquetar_obj(self.libmat)), antes)
+        self.assertEqual((self.principal, self.libmat), antes)
         self.assertEqual(otro.simbolos["sumar"], 0x00400039)
         self.assertEqual(enlazador.enlazar(BASE).binario.bytes_completos(), self.imagen)
 
@@ -795,12 +774,12 @@ class TestEnlaceCargaEjecucion(unittest.TestCase):
         self.assertEqual(_leer64(ram, meta["simbolos"]["resultado"]), CODIGO_ERROR)
         self.assertEqual(_leer64(ram, meta["simbolos"]["copia"]), 0)
 
-    def test_cargar_archivo_obj_se_enlaza_automaticamente(self) -> None:
+    def test_cargar_archivo_tobj_se_enlaza_automaticamente(self) -> None:
         ram, banco = RAMMemory(), BancoRegistros()
         cargador = CargadorEnigma(ram=ram, banco=banco)
         with tempfile.TemporaryDirectory() as tmp:
-            ruta = os.path.join(tmp, "duplicador.obj")
-            guardar_obj(_modulo_duplicador(), ruta)
+            ruta = os.path.join(tmp, "duplicador.tobj")
+            guardar_tobj(_modulo_duplicador(), ruta)
             meta = cargador.cargar_archivo(ruta, direccion_destino=0x00250000)
         self.assertEqual(meta["direccion_base"], 0x00250000)
         self.assertEqual(banco.pc, 0x00250000)
@@ -808,13 +787,10 @@ class TestEnlaceCargaEjecucion(unittest.TestCase):
         CPU(ram=ram, banco=banco).ejecutar(max_ciclos=10_000)
         self.assertEqual(_leer64(ram, meta["simbolos"]["doble"]), 42)
 
-    def test_cargar_archivo_obj_con_importaciones_se_rechaza(self) -> None:
+    def test_cargar_archivo_tobj_con_importaciones_se_rechaza(self) -> None:
         cargador = CargadorEnigma(ram=RAMMemory(), banco=BancoRegistros())
-        with tempfile.TemporaryDirectory() as tmp:
-            ruta = os.path.join(tmp, "principal.obj")
-            guardar_obj(construir_modulo_principal(), ruta)
-            with self.assertRaises(SimboloNoDefinido):
-                cargador.cargar_archivo(ruta)
+        with self.assertRaises(SimboloNoDefinido):
+            cargador.cargar_archivo(RUTA_PRINCIPAL)
 
     def test_el_cargador_sigue_aplicando_el_mapa_de_memoria(self) -> None:
         cargador = CargadorEnigma(ram=RAMMemory(), banco=BancoRegistros())
@@ -859,13 +835,12 @@ class TestEnlaceConCodigoDelEquipo(unittest.TestCase):
                 self.assertEqual(mcd, 6 if reubicar else 0)
 
     def test_biblioteca_fpu_como_modulo_objeto(self) -> None:
-        leido = ModuloObjeto.deserializar(empaquetar_obj(self.fpu))
-        self.assertEqual(leido, self.fpu)
+        self.assertIsNone(self.fpu.validar())
         self.assertEqual(
-            [s.nombre for s in leido.exportaciones], list(self.EXPORTACIONES_FPU)
+            [s.nombre for s in self.fpu.exportaciones], list(self.EXPORTACIONES_FPU)
         )
-        self.assertEqual(len(leido.reubicaciones), 68)  # un ABS32 por cada JMP / CALL
-        self.assertEqual({m.nombre_tipo for m in leido.reubicaciones}, {"ABS32"})
+        self.assertEqual(len(self.fpu.reubicaciones), 68)  # un ABS32 por cada JMP / CALL
+        self.assertEqual({m.nombre_tipo for m in self.fpu.reubicaciones}, {"ABS32"})
 
     def test_cliente_separado_llama_a_la_fpu_reubicada(self) -> None:
         """
@@ -900,15 +875,11 @@ class TestEnlaceConCodigoDelEquipo(unittest.TestCase):
 
 
 class TestLineaDeComandos(unittest.TestCase):
-    """python -m spl.enlazador: analisis, enlace a .e64 y errores."""
+    """python -m spl.enlazador: analisis, enlace mostrado en texto y errores."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = self._tmp.name
-        self.principal = os.path.join(self.dir, "principal.obj")
-        self.libmat = os.path.join(self.dir, "libmat.obj")
-        guardar_obj(construir_modulo_principal(), self.principal)
-        guardar_obj(construir_modulo_libmat(), self.libmat)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -920,39 +891,34 @@ class TestLineaDeComandos(unittest.TestCase):
         return codigo, salida.getvalue(), errores.getvalue()
 
     def test_analisis(self) -> None:
-        codigo, salida, _ = self._ejecutar(self.principal)
+        codigo, salida, _ = self._ejecutar(RUTA_PRINCIPAL)
         self.assertEqual(codigo, 0)
-        for fragmento in ("Encabezados de seccion", "Tabla de exportaciones",
+        for fragmento in ("Secciones", "Tabla de exportaciones",
                           "Tabla de importaciones", "Marcas de reubicacion", "IMPORTADO"):
             self.assertIn(fragmento, salida)
 
-    def test_enlace_genera_un_e64_que_carga_y_ejecuta(self) -> None:
-        salida_e64 = os.path.join(self.dir, "programa.e64")
+    def test_enlace_se_muestra_en_texto_sin_escribir_archivos(self) -> None:
         codigo, salida, _ = self._ejecutar(
-            self.principal, self.libmat, "-o", salida_e64, "--base", "0x00300000",
-            "--mapa", "--sin-informe",
+            RUTA_PRINCIPAL, RUTA_LIBMAT, "--base", "0x00300000", "--mapa", "--binario",
+            "--sin-informe",
         )
         self.assertEqual(codigo, 0)
         self.assertIn("Mapa de enlace: base 0x00300000", salida)
-        self.assertNotIn("Encabezados de seccion", salida)
-
-        with open(salida_e64, "rb") as f:
-            binario = BinarioEnigma.deserializar_e64(f.read())
-        self.assertEqual(binario.direccion_base, 0x00300000)
-        self.assertEqual(binario.tabla_simbolos["sumar"], 0x00300039)
-
-        ram, banco = RAMMemory(), BancoRegistros()
-        CargadorEnigma(ram=ram, banco=banco).cargar_archivo(salida_e64)
-        CPU(ram=ram, banco=banco).ejecutar(max_ciclos=10_000)
-        self.assertEqual(_leer64(ram, binario.tabla_simbolos["resultado"]), 42)
+        self.assertIn("0x00300039  sumar", salida)
+        self.assertIn("[Dir 0x00300000 (.text+0x0000)", salida)
+        self.assertNotIn("Modulo objeto 'principal'", salida)
+        self.assertEqual(os.listdir(self.dir), [])
+        # La opcion -o (escribir un ejecutable binario) ya no existe
+        with self.assertRaises(SystemExit):
+            self._ejecutar(RUTA_PRINCIPAL, RUTA_LIBMAT, "-o", os.path.join(self.dir, "x.e64"))
 
     def test_errores_devuelven_codigo_1(self) -> None:
-        codigo, _, errores = self._ejecutar(self.principal, "--mapa")
+        codigo, _, errores = self._ejecutar(RUTA_PRINCIPAL, "--mapa")
         self.assertEqual(codigo, 1)
         self.assertIn("SimboloNoDefinido", errores)
         self.assertIn("'sumar'", errores)
 
-        codigo, _, errores = self._ejecutar(os.path.join(self.dir, "no_existe.obj"))
+        codigo, _, errores = self._ejecutar(os.path.join(self.dir, "no_existe.tobj"))
         self.assertEqual(codigo, 1)
 
         basura = os.path.join(self.dir, "basura.obj")

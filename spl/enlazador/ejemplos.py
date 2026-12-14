@@ -10,7 +10,7 @@ ellos S + A. Las constantes CODIGO_* y DATOS_PRINCIPAL guardan los mismos bytes
 como referencia; las pruebas comprueban que coinciden con los .tobj y con el
 ensamblador oficial.
 
-  principal.obj  (.text 57 B, .data 32 B, .bss 16 B; entrada en main)
+  principal.tobj  (.text 57 B, .data 32 B, .bss 16 B; entrada en main)
     +0x00 main:   ADDI R1, R0, %hi(valores)  HI16  en +0x02 -> valores (local)
     +0x04         SHL  R1, R1, 16
     +0x08         ADDI R1, R1, %lo(valores)  LO16  en +0x0A -> valores (local)
@@ -27,7 +27,7 @@ ensamblador oficial.
     +0x34         STORE R5, [R1 + 16]
     +0x38 fin:    HLT
 
-  libmat.obj  (.text 13 B)
+  libmat.tobj  (.text 13 B)
     +0x00 sumar:  ADD  R5, R2, R3            exportado
     +0x03         RET
     +0x04 error:  ADDI R5, R0, 0x00EE        exportado; usa el R1 que dejo main

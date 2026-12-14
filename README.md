@@ -31,7 +31,7 @@ Enigma-64 es un computador Von Neumann de 64 bits con memoria paginada dispersa,
 | `0x00001000` – `0x000FFFFF` | ~1 MiB | Firmware residente y subrutina de carga inicial |
 | `0x00100000` – `0x001FFFFF` | 1 MiB | Área de trabajo del sistema y tablas del monitor |
 | `0x00200000` – `0xBFFFFFFF` | ~3 GiB | Espacio de usuario: código (`.text`), datos (`.data`) y montículo (*heap*) |
-| `0xC0000000` – `0xEFFFFFFF` | 768 MiB | Pila de usuario (*stack*), decrece desde `0xEFFFFFFF` |
+| `0xC0000000` – `0xEFFFFFFF` | 768 MiB | Pila de usuario (*stack*), decrece desde `0xEFFFFFFF`; los programas del compilador SPL arrancan con SP = `0xF0000000` (primer dato en `0xEFFFFFF8`, alineado a 8) |
 | `0xFF000000` – `0xFFFFFFFF` | 16 MiB | Espacio reservado para E/S mapeada en memoria (MMIO) |
 
 ---
@@ -41,7 +41,7 @@ Enigma-64 es un computador Von Neumann de 64 bits con memoria paginada dispersa,
 ```text
 Enigma-64/
 ├── main.py                     Punto de entrada: lanza la interfaz gráfica del emulador
-├── Makefile                    Atajos: escenarios del SPL, pruebas y módulo C
+├── Makefile                    Atajos: programas del SPL por las 4 etapas, pruebas y módulo C
 ├── requirements.txt            Dependencias del proyecto (pytest y ply)
 ├── environment.yml             Entorno conda equivalente
 ├── enigma64/                   Núcleo del emulador
@@ -49,26 +49,26 @@ Enigma-64/
 │   ├── alu.py                  Unidad Aritmético-Lógica (ALU) pura de 64 bits
 │   ├── registros.py            Banco de registros y registro de estado (SR)
 │   ├── memoria.py              Controlador de memoria RAM física y buses
-│   ├── cargador.py             Cargador de ejecutables (.e64, .obj, .tobj, .bin) y editor de bits
+│   ├── cargador.py             Cargador de imágenes en memoria (y de .e64, .tobj, .bin) y editor de bits
 │   ├── ensamblador.py          Ensamblador de dos pasadas de Enigma-64 (lo usan la FPU y el traductor)
 │   ├── perifericos.py          Subsistema MMIO y controlador de pantalla CRT
 │   ├── oraculo_ieee754.py      Oráculo IEEE 754 de referencia para las pruebas de la FPU
 │   ├── programas.py            Programas oficiales de prueba
 │   ├── fpu/                    Emulador de la FPU, tabla canónica FPU_VECTORES y sus rutinas en ensamblador (.s)
-│   └── ui/                     Interfaz gráfica interactiva (Tkinter)
-│       ├── shell/ventana.py    Ventana principal del emulador
-│       ├── core/               Bus de eventos, tema, formato y widgets comunes
-│       ├── paneles/            Paneles: memoria, registros, ALU, CPU, cargador, mapa, MMIO, FPU, algoritmos y traducción
-│       └── servicios/          Lógica sin Tkinter de los paneles (máquina, MMIO, traducción...)
+│   └── ui/                     Interfaz gráfica del SPL (Tkinter): una pestaña por etapa de la cadena
+│       ├── ventana.py          Ventana principal: fuente, preprocesador, compilador, ensamblador y enlazador-cargador
+│       ├── vistas.py           Las pestañas
+│       ├── servicio.py         Lógica sin Tkinter: corre la cadena y prepara los datos de cada pestaña
+│       └── tema.py             Paleta, tipografías y estilos ttk
 ├── spl/                        Sistema de Procesamiento del Lenguaje (SPL)
 │   ├── preprocesador/          Preprocesador de directivas (#include, #define, etc.)
 │   ├── compilador/             Analizador léxico del compilador (PLY) y tablas de símbolos en Python y C
 │   ├── ensamblador/            Analizador léxico del ensamblador SPL
-│   ├── enlazador/              Enlazador de módulos objeto: .obj binario y .tobj en texto (lex.py)
+│   ├── enlazador/              Enlazador-cargador de módulos objeto en memoria o en texto .tobj (lex.py)
 │   ├── traductor/              Traductor de ensamblador CacaoCore-64 a Enigma-64
 │   ├── include/                Cabecera estándar enigma64.h
-│   ├── ejemplos/               Programas de los escenarios integrales del pipeline
-│   └── pipeline.py             Orquestador integral del pipeline SPL (python -m spl)
+│   ├── ejemplos/               Ejemplos en SPL y ensamblador (Taller 01 y librería de estructuras)
+│   └── pipeline.py             Orquestador de las 4 etapas: .pre -> .asm -> módulos reubicables -> RAM -> CPU (python -m spl)
 ├── programas/                  Binarios ejecutables (.bin, .hex, .e64) y bibliotecas
 ├── docs/
 │   ├── reportes/               Reportes técnicos en PDF (Tareas 09, 10, 17 y 27; Taller 01)
@@ -108,17 +108,23 @@ pip install -r requirements.txt
 # Iniciar la interfaz gráfica interactiva
 python main.py
 
-# Analizar módulos objeto (.tobj en texto u .obj binario); --tokens imprime los tokens del lexer
+# Analizar módulos objeto en texto (.tobj); --tokens imprime los tokens del lexer
 python -m spl.enlazador spl/enlazador/objetos/principal.tobj spl/enlazador/objetos/libmat.tobj --tokens
 
-# Enlazar módulos objeto y generar un ejecutable .e64
-python -m spl.enlazador spl/enlazador/objetos/principal.tobj spl/enlazador/objetos/libmat.tobj -o programa.e64 --mapa
+# Enlazar módulos objeto en una dirección de carga e imprimir el mapa de enlace (no se escribe ningún archivo)
+python -m spl.enlazador spl/enlazador/objetos/principal.tobj spl/enlazador/objetos/libmat.tobj --mapa --base 0x00300000
 
 # Volcado en 0 y 1 de cada módulo y de la imagen enlazada, con la base de cada dirección relativa
 python -m spl.enlazador spl/enlazador/objetos/principal.tobj spl/enlazador/objetos/libmat.tobj --binario --mapa --sin-informe
 
-# Ejecutar el pipeline completo del compilador SPL
-python -m spl --escenario 1
+# Correr un programa por las 4 etapas (preprocesador -> compilador -> ensamblador -> enlazador-cargador)
+# y ejecutarlo en la CPU; sin --taller02 corre los 5 programas del Taller 02
+python -m spl --taller02 1
+python -m spl --spl spl/compilador/programas_taller02/prog4_matrices_2d.spl
+
+# Compilar y ejecutar con el compilador; --modo-acceso elige cómo se alcanzan las variables
+# de las funciones contenedoras (SPL v3): enlaces de acceso (por omisión) o display
+python -m spl.compilador programa.spl --ejecutar --modo-acceso display
 
 # Tokenizar un archivo en ensamblador (analizador léxico del ensamblador SPL)
 python -m spl.ensamblador spl/ensamblador/ejemplos/prueba.asm
@@ -201,10 +207,10 @@ La CPU implementa 41 instrucciones divididas en 6 grupos funcionales:
 
 ### Enlazador y Cargador de Programas
 - **Cargador (`CargadorEnigma`)**:
-  - Admite binarios planos (`.bin`), binarios estructurados (`.e64`) y módulos objeto (`.obj` y `.tobj`), que enlaza antes de cargar.
+  - Carga la imagen absoluta que entrega el enlazador directamente en memoria. Admite además binarios planos (`.bin`), binarios estructurados (`.e64`, que usan el traductor y la librería de estructuras) y módulos objeto en texto (`.tobj`), que enlaza antes de cargar.
   - Protege áreas reservadas del sistema (vectores en `0x00000000`, firmware en `0x00001000`) y restringe la carga de programas de usuario a `>= 0x00200000`.
 - **Enlazador (`EnlazadorEnigma`)**:
-  - Procesa módulos objeto reubicables en dos representaciones equivalentes: binaria Big-Endian (`.obj`, firma `EOBJ`) y de texto (`.tobj`). La de texto se analiza con un lexer de `lex.py` (PLY) con un estado exclusivo para el contenido de las secciones; ambas se leen como el mismo módulo. El enlazador solo lee módulos objeto y escribe el ejecutable `.e64`.
+  - Recibe módulos objeto reubicables en memoria (los que produce `enigma64.ensamblador.ensamblar_modulo`) o en texto (`.tobj`), que se analiza con un lexer de `lex.py` (PLY) con un estado exclusivo para el contenido de las secciones. No hay formato binario de módulo objeto ni se escribe ningún archivo: la imagen absoluta se carga en memoria y el código binario se muestra en texto (0 y 1).
   - Resuelve referencias externas contra la tabla global de símbolos (ESTAB) y genera la sección `.bss` inicializada en cero.
   - Aplica las 5 marcas de reubicación: `ABS64`, `ABS32`, `REL16`, `HI16` (con ajuste `+0x8000` por extensión de signo de `ADDI`) y `LO16`.
   - Muestra módulos e imagen en 0 y 1 por instrucción y por palabra (`--binario`), con los campos de cada instrucción, y un mapa de direcciones reubicadas que dice respecto de qué base se mide cada dirección (sección, base de carga o PC siguiente en `REL16`).
@@ -223,16 +229,19 @@ La CPU implementa 41 instrucciones divididas en 6 grupos funcionales:
 - **Preprocesador**: Expansión de macros (simples y parametrizadas), inclusión de cabeceras (`#include`) y compilación condicional (`#ifdef`, `#ifndef`).
 - **Librería de estructuras**: Biblioteca de estructuras de datos (vectores y matrices) importable mediante `#include "estructuras.inc"`.
 - **Compilador SPL**: Analizador léxico PLY para lenguaje imperativo estructurado (tipos primitivos, arreglos, matrices, TDA `struct`, estructuras de control) con gestión integrada de tablas de símbolos (`tablaID`, `tablaNum`, `tablaString`).
+- **Funciones anidadas (SPL v3)**: marco `[BP+0]` BP anterior, `[BP+8]` retorno, `[BP+16]` enlace de acceso, `[BP+24]` 5.º argumento; enlaces de acceso (casos de Aho, Fig. 7.11) o display en la zona estática (`--modo-acceso`). Detalle en `docs/integrantes/informe_integrante3_rte_pila.md`.
+- **Administrador de memoria (SPL v3)**: `enigma64/runtime/rt_heap.asm` atiende `new`/`delete` con etiquetas de frontera (cabecera 24 B + pie 8 B), división y fusión inmediata de bloques libres, políticas *first-fit*/*best-fit* (`--politica-heap`), y detecta puntero nulo o inválido, doble liberación, memoria agotada (tras invocar al GC), choque pila-montículo y recursión infinita (`RT_CHECK_STACK` en cada prólogo). Manual técnico en `docs/integrantes/informe_integrante5_rt_heap.md`.
 - **Ensamblador SPL**: Analizador léxico PLY de la sintaxis ensambladora de Enigma-64.
 - **Enlazador-Cargador**: Analizador léxico PLY del módulo objeto en texto (`.tobj`), enlace de dos pasadas, reubicación y carga (ver *Enlazador y Cargador de Programas*).
 - **Traductor de compatibilidad**: Traducción automática de ensamblador CacaoCore-64 a Enigma-64 (`LOAD`, `STORE`, `LDB`, `STB`, `LEA`), con reubicación a espacio de usuario y alineación de desplazamientos a múltiplos de 8 bytes; asignación de los 16 registros de CacaoCore a R1–R7 con derrame a memoria, y traducción de su ALU de acumulador a las 16 operaciones de Enigma-64 (`python -m spl.traductor programa.asm --ejecutar`).
 
 ### Interfaz Gráfica (GUI)
-- Visualizador y editor interactivo de memoria RAM con selector de banco y conmutación de bits en vivo.
-- Monitor en tiempo real del banco de registros, banderas `SR` y panel de pruebas ALU.
-- Terminal CRT emulada conectada al puerto de salida MMIO (`0xFF001000`).
-- Calculadora reactiva de FPU con desglose de campos IEEE 754 (signo, exponente, mantisa).
-- Cargador de programas (`.e64`, `.obj`, `.tobj`, `.bin` y volcados `.txt`) y panel de traducción de CacaoCore-64 a Enigma-64.
+Una pestaña por etapa de la cadena del SPL (`python main.py`):
+1. **Código fuente**: se escribe el programa o se abre un `.spl` (incluye los cinco programas del Taller 02 como ejemplo).
+2. **Preprocesador**: el `.pre` con el origen de cada línea en el fuente, las macros y los archivos incluidos.
+3. **Compilador**: a. tokens del analizador léxico con la regla (patrón) que los produjo y las tablas de símbolos; b. árbol sintáctico del parser LALR(1); c. salida del analizador semántico (tablas, layouts y árbol anotado con tipos); d. código ensamblador generado.
+4. **Ensamblador**: código binario reubicable de cada módulo objeto, línea por línea junto al `.asm`, con las marcas de reubicación.
+5. **Enlazador-Cargador**: dirección de carga elegible, mapa de memoria, ESTAB, reubicaciones aplicadas, imagen absoluta en 0 y 1, la RAM cargada y la ejecución con traza paso a paso.
 
 ---
 

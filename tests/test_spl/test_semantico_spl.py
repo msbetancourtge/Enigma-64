@@ -687,7 +687,8 @@ class TestControlDeFlujoYFunciones:
         params = {p.nombre: p for p in fn.simbolos_parametros}
         assert params["a"].base_relativa == "R1..R4" and params["a"].desplazamiento == 0
         assert params["d"].base_relativa == "R1..R4" and params["d"].desplazamiento == 3
-        assert params["e"].base_relativa == "R7/BP" and params["e"].desplazamiento == 16
+        # [BP + 16] es el enlace de acceso (contrato 2 del proyecto RTE): el 5.º argumento va en [BP + 24]
+        assert params["e"].base_relativa == "R7/BP" and params["e"].desplazamiento == 24
         assert params["v"].por_referencia is True
         assert params["m"].por_referencia is True
         assert params["s"].por_referencia is True

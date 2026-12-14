@@ -41,6 +41,7 @@ import ply.yacc as yacc
 from spl.compilador.ast_nodos import (
     CATEGORIA_ALIAS,
     CATEGORIA_PRIMITIVO,
+    CATEGORIA_STRUCT,
     AccesoCampo,
     AccesoIndice,
     Asignacion,
@@ -54,6 +55,8 @@ from spl.compilador.ast_nodos import (
     EspecificadorTipo,
     ExpresionBinaria,
     ExpresionUnaria,
+    ExprNew,
+    ExprNull,
     Identificador,
     ListaInicializadores,
     LiteralBooleano,
@@ -64,10 +67,13 @@ from spl.compilador.ast_nodos import (
     LlamadaFuncion,
     Parametro,
     ProgramaAST,
+    SentenciaDelete,
     SentenciaExpresion,
+    SentenciaGC,
     SentenciaReturn,
     SentenciaVacia,
     Sizeof,
+    TipoRef,
 )
 from spl.compilador.lexer import CompiladorLexer, ErrorLexico
 from spl.compilador.tablas import GestorTablasSimbolos, desescapar_cadena
@@ -264,8 +270,8 @@ class _ProduccionesDeclaraciones:
     # --- Especificador de tipo ------------------------------------------------
 
     def p_especificador_tipo(self, p):
-        """especificador_tipo : tipo_base
-                              | CONST tipo_base"""
+        """especificador_tipo : tipo_sin_const
+                              | CONST tipo_sin_const"""
         if len(p) == 2:
             p[0] = p[1]
         else:
@@ -273,6 +279,24 @@ class _ProduccionesDeclaraciones:
             p[0].es_const = True
             pos = _pos(p, 1)  # la construcción empieza en 'const'
             p[0].linea, p[0].columna = pos["linea"], pos["columna"]
+
+    def p_tipo_sin_const(self, p):
+        """tipo_sin_const : tipo_base
+                          | tipo_ref"""
+        p[0] = p[1]
+
+    def p_tipo_ref(self, p):
+        """tipo_ref : REF tipo_referenciable"""
+        p[0] = TipoRef(tipo=p[2], **_pos(p, 1))
+
+    def p_tipo_referenciable_base_o_ref(self, p):
+        """tipo_referenciable : tipo_base
+                              | tipo_ref"""
+        p[0] = p[1]
+
+    def p_tipo_referenciable_id(self, p):
+        """tipo_referenciable : ID"""
+        p[0] = EspecificadorTipo(nombre=p[1], categoria=CATEGORIA_STRUCT, **_pos(p, 1))
 
     def p_tipo_base_primitivo(self, p):
         """tipo_base : INT_TYPE
@@ -425,7 +449,8 @@ class _ProduccionesDeclaraciones:
         """'f(void)' equivale a una función sin parámetros."""
         if len(params) == 1:
             unico = params[0]
-            if (unico.tipo.nombre == "void" and unico.tipo.es_primitivo
+            if (isinstance(unico.tipo, EspecificadorTipo)
+                    and unico.tipo.nombre == "void" and unico.tipo.es_primitivo
                     and not unico.tipo.es_const and unico.nombre is None
                     and not unico.dimensiones):
                 return []
@@ -531,6 +556,7 @@ class _ProduccionesSentenciasExpresiones:
 
     def p_elemento_bloque(self, p):
         """elemento_bloque : declaracion_variable
+                           | definicion_funcion
                            | sentencia"""
         p[0] = p[1]
 
@@ -545,7 +571,9 @@ class _ProduccionesSentenciasExpresiones:
                      | sentencia_for
                      | sentencia_return
                      | sentencia_break
-                     | sentencia_continue"""
+                     | sentencia_continue
+                     | sentencia_delete
+                     | sentencia_gc"""
         p[0] = p[1]
 
     def p_sentencia_vacia(self, p):
@@ -708,6 +736,14 @@ class _ProduccionesSentenciasExpresiones:
         """sentencia_continue : CONTINUE PUNTO_Y_COMA"""
         p[0] = SentenciaContinue(**_pos(p, 1))
 
+    def p_sentencia_delete(self, p):
+        """sentencia_delete : DELETE expresion PUNTO_Y_COMA"""
+        p[0] = SentenciaDelete(expresion=p[2], **_pos(p, 1))
+
+    def p_sentencia_gc(self, p):
+        """sentencia_gc : GC PARENTESIS_IZQ PARENTESIS_DER PUNTO_Y_COMA"""
+        p[0] = SentenciaGC(**_pos(p, 1))
+
     # --- Expresiones: 13 niveles, asociatividad izquierda -------------------------
     #
     #   1 expr_or (||)            6 expr_igualdad (== !=)          11 expr_unaria (+ - ! ~ sizeof)
@@ -768,6 +804,10 @@ class _ProduccionesSentenciasExpresiones:
                        | SIZEOF PARENTESIS_IZQ expresion PARENTESIS_DER"""
         p[0] = Sizeof(objetivo=p[3], **_pos(p, 1))
 
+    def p_expr_new(self, p):
+        """expr_unaria : NEW tipo_referenciable"""
+        p[0] = ExprNew(tipo=p[2], **_pos(p, 1))
+
     def p_expr_postfija_indice(self, p):
         """expr_postfija : expr_postfija CORCHETE_IZQ expresion CORCHETE_DER"""
         p[0] = AccesoIndice(base=p[1], indice=p[3], **_pos_nodo(p[1]))
@@ -805,6 +845,10 @@ class _ProduccionesSentenciasExpresiones:
     def p_expr_primaria_literal(self, p):
         """expr_primaria : literal"""
         p[0] = p[1]
+
+    def p_expr_primaria_null(self, p):
+        """expr_primaria : NULL_LIT"""
+        p[0] = ExprNull(**_pos(p, 1))
 
     # --- Literales -----------------------------------------------------------
 

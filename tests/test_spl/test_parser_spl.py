@@ -537,9 +537,13 @@ class TestDeclaracionFuncion:
             ("mcd", True), ("main", False), ("mcd", False),
         ]
 
-    def test_funcion_anidada_es_error(self, parser):
-        _, errores = parser.analizar("void f() { void g() { } }")
-        assert errores
+    def test_funcion_anidada_en_bloque(self, parser):
+        f = unica(parser, "void f() { void g() { } }")
+        assert len(f.cuerpo.elementos) == 1
+        g = f.cuerpo.elementos[0]
+        assert isinstance(g, DefinicionFuncion)
+        assert g.nombre == "g"
+        assert g.cuerpo == Bloque([])
 
     def test_falta_parentesis_de_cierre(self, parser):
         _, errores = parser.analizar("int f(int a { return a; }")

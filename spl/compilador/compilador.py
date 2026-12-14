@@ -20,12 +20,15 @@ from enigma64 import (
     BancoRegistros,
     BinarioEnigma,
     CargadorEnigma,
+    Perifericos,
     RAMMemory,
 )
 from enigma64.cargador import _formatear_imagen_binaria_bits
 from spl.compilador.ast_nodos import ProgramaAST
 from spl.compilador.generador import (
     DIRECCION_BASE_CODIGO,
+    MODOS_ACCESO,
+    RUTINA_CHECK_STACK,
     ErrorGeneracion,
     REGISTROS_TRAZA,
     ResultadoEnsambladoPrograma,
@@ -33,6 +36,12 @@ from spl.compilador.generador import (
     ensamblar_programa_completo,
     generar_programa_completo,
     interpretar_valor,
+)
+from spl.compilador.rt_errores import (
+    TAMANO_HEAP_DEFECTO,
+    runtime_disponible_define,
+    simbolo_exportado_por,
+    validar_opciones_heap,
 )
 from spl.compilador.parser import CompiladorParser
 from spl.compilador.semantico import (
@@ -42,7 +51,7 @@ from spl.compilador.semantico import (
 )
 from spl.compilador.tablas import GestorTablasSimbolos
 from spl.enlazador.enlace import ResultadoEnlace
-from spl.enlazador.objeto import ErrorEnlazador
+from spl.enlazador.objeto import ErrorEnlazador, ModuloObjeto
 from spl.preprocesador.motor import (
     PreprocesadorError,
     ResultadoPreprocesamiento,
@@ -106,8 +115,7 @@ class ResultadoCompilacion:
     asm_usuario: str = ""
     asm_completo: str = ""
     ensamblado: Optional[ResultadoEnsambladoPrograma] = None
-    binario_e64: Optional[BinarioEnigma] = None
-    bytes_e64: Optional[bytes] = None
+    binario_e64: Optional[BinarioEnigma] = None   # imagen enlazada en memoria (no se serializa)
     volcado_binario: str = ""
     errores: List[ErrorCompilacion] = field(default_factory=list)
 
@@ -151,6 +159,15 @@ class ResultadoCompilacion:
         return self.ensamblado.rutinas_fpu if self.ensamblado is not None else ()
 
     @property
+    def rutinas_runtime(self) -> Tuple[str, ...]:
+        return self.ensamblado.rutinas_runtime if self.ensamblado is not None else ()
+
+    @property
+    def direccion_heap(self) -> Optional[int]:
+        """Dirección final del símbolo HEAP (.bss del montículo), si el programa usa heap."""
+        return self.ensamblado.direccion_heap if self.ensamblado is not None else None
+
+    @property
     def globales(self) -> List[SimboloVariable]:
         if self.resultado_semantico is None:
             return []
@@ -184,6 +201,8 @@ class ResultadoEjecucion:
     volcado_binario_ram: str
     traza: List[PasoEjecucionCPU] = field(default_factory=list)
     globales_en_ram: List[Tuple[str, str, int, Any]] = field(default_factory=list)
+    salida_mmio: str = ""
+    perifericos: Optional[Perifericos] = None
 
     def resumir_traza(self, incluir_fpu: bool = False) -> List[PasoEjecucionCPU]:
         return list(self.traza) if incluir_fpu else [p for p in self.traza if not p.en_fpu]
@@ -208,16 +227,25 @@ class CompiladorSPL:
         dirs_inclusion: Optional[Sequence[str]] = None,
         definiciones: Optional[Dict[str, Any]] = None,
         direccion_base: int = DIRECCION_BASE_CODIGO,
-        plegar_constantes: bool = True,
         exigir_main: bool = True,
         usar_cabeceras_pre: bool = True,
+        modo_acceso: str = "enlaces",
+        politica_heap: str = "first-fit",
+        tam_heap: int = TAMANO_HEAP_DEFECTO,
+        modulos_runtime_extra: Optional[Sequence[ModuloObjeto]] = None,
     ) -> None:
+        if modo_acceso not in MODOS_ACCESO:
+            raise ValueError(f"modo de acceso '{modo_acceso}' invalido: use {' o '.join(MODOS_ACCESO)}")
+        politica_ok, tam_ok = validar_opciones_heap(politica_heap, tam_heap)
         self.dirs_inclusion = list(dirs_inclusion) if dirs_inclusion is not None else None
         self.definiciones = dict(definiciones) if definiciones is not None else None
         self.direccion_base = direccion_base
-        self.plegar_constantes = plegar_constantes
         self.exigir_main = exigir_main
         self.usar_cabeceras_pre = usar_cabeceras_pre
+        self.modo_acceso = modo_acceso   # variables de funciones contenedoras: 'enlaces' o 'display'
+        self.politica_heap = politica_ok
+        self.tam_heap = tam_ok
+        self.modulos_runtime_extra: Tuple[ModuloObjeto, ...] = tuple(modulos_runtime_extra or ())
 
     def compilar_texto(
         self,
@@ -226,10 +254,9 @@ class CompiladorSPL:
         emitir_pre: bool = False,
         ruta_salida_pre: Optional[Union[str, Path]] = None,
         ruta_salida_asm: Optional[Union[str, Path]] = None,
-        ruta_salida_e64: Optional[Union[str, Path]] = None,
         incluir_fpu_en_binario: bool = False,
     ) -> ResultadoCompilacion:
-        """Compila un texto SPL (o archivo si `ruta_origen` existe en disco) hasta .e64."""
+        """Compila un texto SPL (o archivo si `ruta_origen` existe en disco) hasta la imagen enlazada."""
         ruta_str = str(ruta_origen) if ruta_origen is not None else None
         res = ResultadoCompilacion(ok=False, fuente_original=fuente, ruta_fuente=ruta_str)
 
@@ -326,11 +353,27 @@ class CompiladorSPL:
 
         # 4. Generador de Código SPL -> Ensamblador Enigma-64
         try:
-            asm_usuario, rutinas_fpu = generar_programa_completo(ast, sem, parser.tablas)
+            # Se enlazan los módulos inyectados o, si no hay, los de enigma64/runtime/
+            # (ensamblar_programa_completo): RT_CHECK_STACK se emite si y solo si
+            # alguno de los que realmente se enlazan la define.
+            if self.modulos_runtime_extra:
+                verificar_pila = simbolo_exportado_por(self.modulos_runtime_extra, RUTINA_CHECK_STACK)
+            else:
+                verificar_pila = runtime_disponible_define(RUTINA_CHECK_STACK)
+            asm_usuario, rutinas_fpu = generar_programa_completo(
+                ast,
+                sem,
+                parser.tablas,
+                modo_acceso=self.modo_acceso,
+                verificar_pila=verificar_pila,
+                politica_heap=self.politica_heap,
+                tam_heap=self.tam_heap,
+            )
             ens = ensamblar_programa_completo(
                 asm_usuario,
                 rutinas_fpu,
                 direccion_base=self.direccion_base,
+                modulos_runtime_extra=self.modulos_runtime_extra,
             )
         except ErrorGeneracion as exc:
             res.errores.append(
@@ -357,7 +400,6 @@ class CompiladorSPL:
         res.asm_completo = ens.asm_completo
         res.ensamblado = ens
         res.binario_e64 = ens.enlace.binario  # imagen absoluta: .text (programa + FPU) y DATOS en cero
-        res.bytes_e64 = res.binario_e64.serializar_e64()
         res.volcado_binario = self._formatear_volcado_compilacion(
             ens, res.binario_e64, incluir_fpu=incluir_fpu_en_binario
         )
@@ -366,11 +408,6 @@ class CompiladorSPL:
             p_asm = Path(ruta_salida_asm).resolve()
             p_asm.parent.mkdir(parents=True, exist_ok=True)
             p_asm.write_text(ens.asm_completo, encoding="utf-8")
-
-        if ruta_salida_e64 is not None:
-            p_e64 = Path(ruta_salida_e64).resolve()
-            p_e64.parent.mkdir(parents=True, exist_ok=True)
-            p_e64.write_bytes(res.bytes_e64)
 
         res.ok = True
         return res
@@ -381,7 +418,6 @@ class CompiladorSPL:
         emitir_pre: bool = False,
         ruta_salida_pre: Optional[Union[str, Path]] = None,
         ruta_salida_asm: Optional[Union[str, Path]] = None,
-        ruta_salida_e64: Optional[Union[str, Path]] = None,
         incluir_fpu_en_binario: bool = False,
     ) -> ResultadoCompilacion:
         """Lee un archivo .spl en disco y ejecuta todo el pipeline de compilación."""
@@ -407,7 +443,6 @@ class CompiladorSPL:
             emitir_pre=emitir_pre,
             ruta_salida_pre=ruta_salida_pre,
             ruta_salida_asm=ruta_salida_asm,
-            ruta_salida_e64=ruta_salida_e64,
             incluir_fpu_en_binario=incluir_fpu_en_binario,
         )
 
@@ -425,8 +460,8 @@ class CompiladorSPL:
 
     @staticmethod
     def _fin_codigo_usuario_en_ensamblado(ens: ResultadoEnsambladoPrograma) -> int:
-        """Primera dirección posterior al código de usuario (donde empieza la FPU enlazada si aplica)."""
-        if not ens.rutinas_fpu:
+        """Primera dirección posterior al código de usuario (donde empiezan FPU o runtime si aplican)."""
+        if not ens.rutinas_fpu and not ens.rutinas_runtime:
             return ens.direccion_base + len(ens.binario_usuario)
         num_lineas_usr = len(ens.asm_usuario.splitlines())
         for pc, num_linea in sorted(ens.mapa_pc.items()):
@@ -436,7 +471,7 @@ class CompiladorSPL:
 
     @staticmethod
     def _limite_codigo_usuario(comp: ResultadoCompilacion) -> int:
-        """Primera dirección que ya pertenece a la FPU enlazada (o fin de código usuario)."""
+        """Primera dirección que ya pertenece a la FPU/runtime enlazados (o fin de código usuario)."""
         if comp.ensamblado is None:
             return comp.direccion_base
         return CompiladorSPL._fin_codigo_usuario_en_ensamblado(comp.ensamblado)
@@ -447,8 +482,8 @@ class CompiladorSPL:
         binario_e64: BinarioEnigma,
         incluir_fpu: bool = False,
     ) -> str:
-        if ens.rutinas_fpu and not incluir_fpu:
-            # Mostrar el tramo de usuario sin inundar con los 3 KB de la FPU salvo que se pida
+        if (ens.rutinas_fpu or ens.rutinas_runtime) and not incluir_fpu:
+            # Mostrar el tramo de usuario sin inundar con FPU/runtime salvo que se pida
             fin_usr = CompiladorSPL._fin_codigo_usuario_en_ensamblado(ens)
             tam_usr = fin_usr - ens.direccion_base
             texto = _formatear_imagen_binaria_bits(
@@ -457,12 +492,13 @@ class CompiladorSPL:
                 base_codigo=ens.direccion_base,
                 base_datos=ens.direccion_base + tam_usr,
                 entry_point=ens.direccion_base,
-                origen="CompiladorSPL (.e64)",
+                origen="CompiladorSPL (imagen enlazada)",
             )
             tam_fpu = len(ens.binario_usuario) - tam_usr
             if tam_fpu > 0:
+                etiqueta = "biblioteca FPU IEEE 754" if ens.rutinas_fpu else "rutinas del runtime"
                 texto += (
-                    f"\n; ... biblioteca FPU IEEE 754 desde 0x{fin_usr:08X} "
+                    f"\n; ... {etiqueta} desde 0x{fin_usr:08X} "
                     f"({tam_fpu} B, use --con-fpu para incluirla)"
                 )
             return texto
@@ -479,18 +515,25 @@ class CompiladorSPL:
         banco: Optional[BancoRegistros] = None,
         cargador: Optional[CargadorEnigma] = None,
         cpu: Optional[CPU] = None,
+        perifericos: Optional[Perifericos] = None,
     ) -> ResultadoEjecucion:
         """
-        Carga el ejecutable .e64 en RAM mediante CargadorEnigma y lo ejecuta en
+        Carga la imagen enlazada en RAM mediante CargadorEnigma y la ejecuta en
         la CPU Enigma-64, devolviendo el volcado binario real desde RAM, la traza
-        paso a paso y los valores finales de registros y memoria global.
+        paso a paso, la salida de pantalla MMIO (0xFF001010) y los valores
+        finales de registros y memoria global.
         """
         if not comp.ok or comp.binario_e64 is None:
             raise ErrorGeneracion("no se puede ejecutar una compilacion con errores")
 
         ram_hw = ram if ram is not None else RAMMemory()
         banco_hw = banco if banco is not None else BancoRegistros()
-        cpu_hw = cpu if cpu is not None else CPU(ram=ram_hw, banco=banco_hw)
+        if cpu is not None:
+            cpu_hw = cpu
+            perif_hw = perifericos if perifericos is not None else getattr(cpu_hw, "perifericos", None)
+        else:
+            perif_hw = perifericos if perifericos is not None else Perifericos()
+            cpu_hw = CPU(ram=ram_hw, banco=banco_hw, perifericos=perif_hw)
         cargador_hw = cargador if cargador is not None else CargadorEnigma(
             ram=ram_hw, banco=banco_hw, cpu=cpu_hw
         )
@@ -518,8 +561,9 @@ class CompiladorSPL:
             )
             tam_fpu = len(comp.binario_usuario) - tam_usuario_vis
             if tam_fpu > 0:
+                etiqueta = "biblioteca FPU IEEE 754" if comp.rutinas_fpu else "rutinas del runtime"
                 volcado_ram += (
-                    f"\n; ... biblioteca FPU IEEE 754 en RAM desde 0x{fin_usuario:08X} "
+                    f"\n; ... {etiqueta} en RAM desde 0x{fin_usuario:08X} "
                     f"({tam_fpu} B, use --con-fpu para incluirla)"
                 )
 
@@ -578,6 +622,10 @@ class CompiladorSPL:
                 val_interp = None if dato is None else interpretar_valor(str(g.tipo), dato)
                 globales_ram.append((g.nombre, str(g.tipo), dir_abs, val_interp))
 
+        salida_mmio = ""
+        if perif_hw is not None and getattr(perif_hw, "pantalla", None) is not None:
+            salida_mmio = perif_hw.pantalla.obtener_texto().strip()
+
         return ResultadoEjecucion(
             compilacion=comp,
             valor_retorno=valor_ret,
@@ -592,6 +640,8 @@ class CompiladorSPL:
             volcado_binario_ram=volcado_ram,
             traza=traza,
             globales_en_ram=globales_ram,
+            salida_mmio=salida_mmio,
+            perifericos=perif_hw,
         )
 
 

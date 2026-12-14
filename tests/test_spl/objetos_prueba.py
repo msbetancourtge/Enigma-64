@@ -1,70 +1,67 @@
 """
-Archivos .obj de prueba para las suites del Enlazador-Cargador - Enigma-64.
+Modulos objeto de prueba en texto (.tobj) para las suites del Enlazador-Cargador.
 
-El Enlazador-Cargador solo lee modulos objeto (.obj y .tobj) y escribe el
-ejecutable .e64. Para probar el lector binario, las pruebas arman los bytes de
-entrada con este codificador propio, escrito a partir de la especificacion del
-formato EOBJ v1 (Big-Endian). Los formatos struct van fijos aqui y no se toman
-de spl/enlazador/objeto.py, asi un cambio en el lector no pasa inadvertido.
+El Enlazador-Cargador recibe los modulos en memoria (del ensamblador) o en texto
+(.tobj) y no escribe archivos: no hay formato binario de modulo objeto. Las
+pruebas que necesitan un .tobj en disco lo arman con este escritor propio, que
+sigue la gramatica que documenta spl/enlazador/texto.py.
 
 Autor: Integrante 3 Michael Stiven Betancourt Gelves - Enlazador-Cargador
 """
 
-import struct
+from spl.enlazador.objeto import (
+    NOMBRE_LIGADURA,
+    NOMBRE_REUBICACION,
+    NOMBRE_TIPO_SECCION,
+    NOMBRE_TIPO_SIMBOLO,
+    SECCION_VACIA,
+    texto_permisos,
+)
 
-# Especificacion del formato (la misma que documenta spl/enlazador/objeto.py)
-FORMATO_CABECERA = ">4sHHHHIIIIIIIIII"   # 52 B
-FORMATO_SECCION = ">IHHIII"              # 20 B: nombre, tipo, permisos, alineacion, tamano, offset
-FORMATO_SIMBOLO = ">IHBBI"               # 12 B: nombre, seccion, ligadura, tipo, valor
-FORMATO_REUBICACION = ">HBBIIi"          # 16 B: seccion, tipo, reservado, offset, simbolo, sumando
-SECCION_BITS, SECCION_INDEFINIDA, BANDERA_ENTRADA = 1, 0xFFFF, 0x0001
 
-
-def empaquetar_obj(modulo) -> bytes:
-    """Bytes del archivo .obj que describe el modulo (no lo valida: sirve para armar casos)."""
-    cadenas, offsets = bytearray(b"\x00"), {"": 0}
-
-    def cadena(texto: str) -> int:
-        if texto not in offsets:
-            offsets[texto] = len(cadenas)
-            cadenas.extend(texto.encode("utf-8") + b"\x00")
-        return offsets[texto]
-
-    nombre_modulo = cadena(modulo.nombre)
-    off_secciones = struct.calcsize(FORMATO_CABECERA)
-    off_contenido = off_secciones + struct.calcsize(FORMATO_SECCION) * len(modulo.secciones)
-    encabezados, contenidos = bytearray(), bytearray()
-    for sec in modulo.secciones:
-        offset = 0
-        if sec.tipo == SECCION_BITS:
-            offset = off_contenido + len(contenidos)
-            contenidos.extend(sec.contenido)
-        encabezados += struct.pack(FORMATO_SECCION, cadena(sec.nombre), sec.tipo, sec.permisos,
-                                   sec.alineacion, sec.tamano, offset)
-    off_simbolos = off_contenido + len(contenidos)
-    simbolos = b"".join(
-        struct.pack(FORMATO_SIMBOLO, cadena(s.nombre), s.seccion, s.ligadura, s.tipo, s.valor)
-        for s in modulo.simbolos
-    )
-    off_marcas = off_simbolos + len(simbolos)
-    marcas = b"".join(
-        struct.pack(FORMATO_REUBICACION, m.seccion, m.tipo, 0, m.offset, m.simbolo, m.sumando)
-        for m in modulo.reubicaciones
-    )
-    off_cadenas = off_marcas + len(marcas)
+def texto_tobj(modulo) -> str:
+    """Texto .tobj que describe el modulo (no lo valida: sirve para armar casos)."""
+    lineas = []
+    if modulo.nombre:
+        lineas.append(f"[MODULO] {modulo.nombre}")
     if modulo.entrada is not None:
-        banderas, (seccion_entrada, offset_entrada) = BANDERA_ENTRADA, modulo.entrada
-    else:
-        banderas, seccion_entrada, offset_entrada = 0, SECCION_INDEFINIDA, 0
-    cabecera = struct.pack(
-        FORMATO_CABECERA, b"EOBJ", 1, 0xE064, banderas, seccion_entrada, offset_entrada,
-        nombre_modulo, len(modulo.secciones), off_secciones, len(modulo.simbolos), off_simbolos,
-        len(modulo.reubicaciones), off_marcas, len(cadenas), off_cadenas,
-    )
-    return cabecera + bytes(encabezados) + bytes(contenidos) + simbolos + marcas + bytes(cadenas)
+        indice, offset = modulo.entrada
+        lineas.append(f"[ENTRADA] {modulo.secciones[indice].nombre} + 0x{offset:04X}")
+    for seccion in modulo.secciones:
+        cabecera = (
+            f"[SECCION] {seccion.nombre} {NOMBRE_TIPO_SECCION[seccion.tipo]} "
+            f"{texto_permisos(seccion.permisos)} ALIN {seccion.alineacion}"
+        )
+        if seccion.tipo == SECCION_VACIA:
+            lineas.append(f"{cabecera} TAM {seccion.tamano_reservado}")
+            continue
+        lineas.append(cabecera + " {")
+        for inicio in range(0, len(seccion.contenido), 16):
+            lineas.append("    " + " ".join(f"{b:02X}" for b in seccion.contenido[inicio:inicio + 16]))
+        lineas.append("}")
+    if modulo.simbolos:
+        lineas.append("[SIMBOLOS]")
+        for simbolo in modulo.simbolos:
+            tipo = NOMBRE_TIPO_SIMBOLO[simbolo.tipo]
+            if simbolo.es_importacion:
+                lineas.append(f"{simbolo.nombre} IMPORTADO {tipo}")
+                continue
+            seccion = "*ABS*" if simbolo.es_absoluto else modulo.secciones[simbolo.seccion].nombre
+            lineas.append(
+                f"{simbolo.nombre} {NOMBRE_LIGADURA[simbolo.ligadura]} {tipo} {seccion} 0x{simbolo.valor:04X}"
+            )
+    if modulo.reubicaciones:
+        lineas.append("[REUBICACIONES]")
+        for marca in modulo.reubicaciones:
+            sumando = "" if marca.sumando == 0 else f" {'+' if marca.sumando > 0 else '-'} {abs(marca.sumando)}"
+            lineas.append(
+                f"{modulo.secciones[marca.seccion].nombre} 0x{marca.offset:04X} "
+                f"{NOMBRE_REUBICACION[marca.tipo]} {modulo.simbolos[marca.simbolo].nombre}{sumando}"
+            )
+    return "\n".join(lineas) + "\n"
 
 
-def guardar_obj(modulo, ruta: str) -> None:
-    """Escribe en disco el .obj de prueba del modulo."""
-    with open(ruta, "wb") as f:
-        f.write(empaquetar_obj(modulo))
+def guardar_tobj(modulo, ruta) -> None:
+    """Escribe el .tobj del modulo en ruta."""
+    with open(ruta, "w", encoding="utf-8") as archivo:
+        archivo.write(texto_tobj(modulo))

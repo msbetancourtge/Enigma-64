@@ -1,20 +1,19 @@
 """
 Linea de comandos del Enlazador de Enigma-64.
 
-    python -m spl.enlazador modulo.obj [otro.tobj ...] [--tokens] [--binario]
-        Analiza cada modulo (.obj binario o .tobj en texto): cabecera,
-        encabezados de seccion, tablas de exportacion e importacion, simbolos
-        locales y marcas de reubicacion. Con --tokens imprime ademas la
-        secuencia de tokens que el lexer de lex.py reconoce en cada .tobj, y con
-        --binario el contenido de cada modulo en 0 y 1 (offsets relativos al
-        inicio de cada seccion).
+    python -m spl.enlazador modulo.tobj [otro.tobj ...] [--tokens] [--binario]
+        Analiza cada modulo objeto en texto (.tobj): secciones, tablas de
+        exportacion e importacion, simbolos locales y marcas de reubicacion. Con
+        --tokens imprime ademas la secuencia de tokens que el lexer de lex.py
+        reconoce en cada .tobj, y con --binario el contenido de cada modulo en
+        0 y 1 (offsets relativos al inicio de cada seccion).
 
-    python -m spl.enlazador a.obj b.obj -o programa.e64 [--base 0x00200000]
-                                 [--entrada main] [--mapa] [--sin-informe]
-        Ademas los enlaza y escribe un ejecutable .e64 absoluto, que el Cargador
-        (o la pestana Cargador de la interfaz) deposita en RAM. Con --binario
-        imprime tambien la imagen enlazada en 0 y 1 (direccion absoluta y offset
-        relativo a la base de su seccion).
+    python -m spl.enlazador a.tobj b.tobj --mapa [--base 0x00200000]
+                                 [--entrada main] [--sin-informe]
+        Ademas los enlaza en la direccion de carga e imprime el mapa de enlace.
+        Con --binario imprime tambien la imagen absoluta en 0 y 1 (direccion
+        absoluta y offset relativo a la base de su seccion). No se escribe
+        ningun archivo: el codigo binario se muestra en texto.
 """
 
 from __future__ import annotations
@@ -62,12 +61,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m spl.enlazador",
         description=(
-            "Analiza modulos objeto reubicables de Enigma-64 (.obj binario o .tobj "
-            "en texto) y, con -o o --mapa, los enlaza en un ejecutable absoluto."
+            "Analiza modulos objeto reubicables de Enigma-64 (.tobj en texto) y, "
+            "con --mapa, los enlaza en una imagen absoluta que se muestra en texto."
         ),
     )
-    parser.add_argument("objetos", nargs="+", help="modulos objeto .obj o .tobj")
-    parser.add_argument("-o", "--salida", help="escribe el ejecutable .e64 enlazado")
+    parser.add_argument("objetos", nargs="+", help="modulos objeto .tobj")
     parser.add_argument(
         "--base", type=_direccion, default=USER_MEM_START,
         help="direccion de carga del enlace (por defecto 0x%(default)08X)",
@@ -98,19 +96,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.binario:
             print("\n\n".join(modulo.formatear_binario_bits() for modulo in modulos))
 
-        if args.salida or args.mapa:
+        if args.mapa:
             resultado = EnlazadorEnigma(modulos).enlazar(args.base, args.entrada)
-            if args.mapa:
-                print("\n" + resultado.informe())
+            print("\n" + resultado.informe())
             if args.binario:
                 print("\n" + resultado.formatear_binario_bits())
-            if args.salida:
-                with open(args.salida, "wb") as f:
-                    f.write(resultado.binario.serializar_e64())
-                print(
-                    f"\nEjecutable escrito en {args.salida}: {resultado.tamano_total} bytes "
-                    f"en 0x{resultado.direccion_base:08X}, entrada 0x{resultado.entry_point:08X}"
-                )
     except (OSError, ErrorCargador) as exc:
         print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

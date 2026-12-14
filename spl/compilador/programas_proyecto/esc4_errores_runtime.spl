@@ -1,0 +1,51 @@
+/* ============================================================================
+ * Proyecto Final Enigma-64 RTE (SPL v3) — Escenario 4
+ * Deteccion de errores en tiempo de ejecucion con numero de linea por MMIO
+ * (puerto 0xFF001010, rutina RT_ERROR).
+ *
+ * Seleccion de caso mediante macros del preprocesador:
+ *   (por defecto)      : puntero nulo       (delete null)
+ *   -D ERR_DOUBLE_FREE : doble liberacion   (delete p; delete p;)
+ *   -D ERR_RECURSION   : recursion infinita (desbordamiento de pila)
+ *   -D ERR_OOM         : memoria agotada    (OOM tras intentar GC automatico)
+ * ============================================================================ */
+
+struct Nodo {
+    int dato;
+};
+
+struct BloqueGrande {
+    int datos[1024];
+};
+
+#ifdef ERR_RECURSION
+int desbordar(int n) {
+    return desbordar(n + 1);
+}
+#endif
+
+int main() {
+#ifdef ERR_DOUBLE_FREE
+    ref Nodo p = new Nodo;
+    p->dato = 7;
+    delete p;
+    delete p;
+    return 0;
+#else
+#ifdef ERR_RECURSION
+    return desbordar(0);
+#else
+#ifdef ERR_OOM
+    ref BloqueGrande b1 = new BloqueGrande;
+    ref BloqueGrande b2 = new BloqueGrande;
+    b1->datos[0] = 1;
+    b2->datos[0] = 2;
+    return b1->datos[0] + b2->datos[0];
+#else
+    ref Nodo p = null;
+    delete p;
+    return 0;
+#endif
+#endif
+#endif
+}

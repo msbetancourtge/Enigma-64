@@ -204,10 +204,10 @@ class TestOrquestadorSPLTaller02YCLI:
             assert res.ejecucion is not None
             assert res.ejecucion.valor_retorno == pytest.approx(esperado, abs=1e-12)
             informe = res.generar_informe(incluir_pre=True, incluir_binario=True, max_pasos_traza=10)
-            assert "[ETAPA 1] PREPROCESADOR SPL (.spl -> .pre)" in informe
-            assert "[ETAPA 2] COMPILADOR FRONTEND" in informe
-            assert "[ETAPA 3] GENERADOR ASM Y VOLCADO BINARIO PURO (0s y 1s)" in informe
-            assert "[ETAPA 4] EJECUCIÓN PASO A PASO EN CPU ENIGMA-64" in informe
+            assert "[ETAPA 1/4] PREPROCESADOR (.spl -> .pre)" in informe
+            assert "[ETAPA 2/4] COMPILADOR (.pre -> .asm)" in informe
+            assert "[ETAPA 3/4] ENSAMBLADOR (.asm -> módulos objeto reubicables)" in informe
+            assert "[ETAPA 4/4] ENLAZADOR-CARGADOR" in informe and "Volcado binario (0s y 1s)" in informe
             assert "ESTADO GLOBAL: EXITOSO" in informe
 
     def test_cli_taller02_programa_individual(self) -> None:

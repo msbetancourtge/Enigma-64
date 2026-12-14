@@ -390,6 +390,19 @@ def _parse_mem_interior(interior: str, simbolos: Dict[str, int]) -> Tuple[int, i
         return rs1, 0
 
 
+def listar_instrucciones(codigo_asm: str) -> List[Tuple[int, int, int]]:
+    """
+    (offset dentro de .text, longitud en bytes, numero de linea) de cada instruccion
+    del codigo, contando desde 0 como ensamblar_modulo. Sirve para mostrar el
+    codigo reubicable junto a la linea del .asm que lo produjo.
+    """
+    _simbolos, instrucciones, _reservas = _primera_pasada(codigo_asm, 0)
+    return [
+        (pc, _calcular_longitud(mnemonico, ops, num_linea), num_linea)
+        for pc, mnemonico, ops, _linea, num_linea in instrucciones
+    ]
+
+
 def _desplazamiento_de_memoria(operando: str) -> str:
     """'[R1 + 8]' -> '8'; '[R1 - x]' -> 'x'; '[R1]' -> ''."""
     interior = operando.strip()[1:-1]

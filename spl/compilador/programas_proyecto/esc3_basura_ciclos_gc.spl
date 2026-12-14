@@ -1,0 +1,44 @@
+/* ============================================================================
+ * Proyecto Final Enigma-64 RTE (SPL v3) — Escenario 3
+ * Basura con ciclos y recoleccion conservadora marcar-y-barrer tricolor.
+ *
+ * 1. main() reserva un nodo raiz vivo (superviviente = 42).
+ * 2. crear_ciclo() construye una lista circular A -> B -> C -> A en el heap.
+ * 3. Al retornar crear_ciclo() y limpiar los registros temporales, el ciclo
+ *    pierde toda referencia externa (inaccesible desde pila, globales y R1..R5).
+ * 4. gc() ejecuta RT_GC_COLLECT: marca raiz como negro y reclama los 3 nodos
+ *    del ciclo (A, B, C), fusionando el espacio libre.
+ * ============================================================================ */
+
+struct Nodo {
+    int dato;
+    ref Nodo sig;
+};
+
+void crear_ciclo() {
+    ref Nodo a = new Nodo;
+    ref Nodo b = new Nodo;
+    ref Nodo c = new Nodo;
+    a->dato = 10;
+    b->dato = 20;
+    c->dato = 30;
+    a->sig = b;
+    b->sig = c;
+    c->sig = a;
+}
+
+int limpiar_registros(int p1, int p2, int p3, int p4) {
+    return p1 + p2 + p3 + p4;
+}
+
+int main() {
+    ref Nodo raiz = new Nodo;
+    raiz->dato = 42;
+    raiz->sig = null;
+
+    crear_ciclo();
+    limpiar_registros(1, 2, 3, 4);
+    gc();
+
+    return raiz->dato;
+}

@@ -1,0 +1,56 @@
+// SPL v3 - Aho et al., Fig. 7.11 d: sort contiene exchange y quicksort;
+// quicksort contiene partition. Incluye además memoria dinámica (ref/new/delete/gc).
+
+struct Nodo { int dato; ref Nodo sig; };
+
+void sort(int a[], int n) {
+    int pivote = 0;
+
+    void exchange(int i, int j) {
+        int t = a[i];
+        a[i] = a[j];
+        a[j] = t;
+    }
+
+    void quicksort(int m, int n_qs) {
+        int i = m;
+
+        int partition(int y, int z) {
+            int v = a[z];
+            int k = y - 1;
+            int j;
+            for (j = y; j < z; j++) {
+                if (a[j] <= v) {
+                    k++;
+                    exchange(k, j);
+                }
+            }
+            exchange(k + 1, z);
+            pivote = k + 1;
+            return k + 1;
+        }
+
+        if (n_qs > m) {
+            i = partition(m, n_qs);
+            quicksort(m, i - 1);
+            quicksort(i + 1, n_qs);
+        }
+    }
+
+    quicksort(0, n - 1);
+}
+
+int main() {
+    int datos[5] = {5, 3, 1, 4, 2};
+    sort(datos, 5);
+
+    ref Nodo a = new Nodo;
+    ref Nodo b = new Nodo;
+    a->dato = 1;
+    a->sig = b;
+    b->sig = a;
+    delete b;
+    a = null;
+    gc();
+    return 0;
+}

@@ -1,23 +1,19 @@
 """
 SPL — Sistema de Procesamiento del Lenguaje para el computador Enigma-64 (Noctua Systems).
 
-Integra los 4 subsistemas del Taller #01:
-  1. Preprocesador (spl.preprocesador)
-  2. Analizador Léxico del Compilador & Tablas de Símbolos (spl.compilador)
-  3. Analizador Léxico del Ensamblador (spl.ensamblador)
-  4. Orquestador del Pipeline & Enlazador-Cargador (spl.pipeline / spl.enlazador)
+Cadena de 4 etapas que termina en la máquina de Enigma-64:
+  1. Preprocesador (spl.preprocesador)              .spl -> .pre
+  2. Compilador (spl.compilador)                    .pre -> .asm
+  3. Ensamblador (enigma64.ensamblador)             .asm -> módulos objeto reubicables
+  4. Enlazador-Cargador (spl.enlazador + cargador)  módulos -> imagen absoluta en RAM -> CPU
+El orquestador (spl.pipeline) las encadena para un programa y arma el informe.
 """
 
 from spl.pipeline import (
     DIR_PROGRAMAS_TALLER02,
     PROGRAMAS_TALLER02,
-    EtapaCompiladorResult,
-    EtapaEnlazadorCargadorResult,
-    EtapaEnsambladorResult,
-    EtapaPreprocesadorResult,
     OrquestadorSPL,
     ResultadoCompilacionPipeline,
-    ResultadoPipelineSPL,
     verificar_modulo_c_tablas,
 )
 
@@ -26,10 +22,5 @@ __all__ = [
     "PROGRAMAS_TALLER02",
     "OrquestadorSPL",
     "ResultadoCompilacionPipeline",
-    "ResultadoPipelineSPL",
-    "EtapaPreprocesadorResult",
-    "EtapaCompiladorResult",
-    "EtapaEnsambladorResult",
-    "EtapaEnlazadorCargadorResult",
     "verificar_modulo_c_tablas",
 ]

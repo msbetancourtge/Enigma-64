@@ -1,20 +1,18 @@
 """
-Interfaz grafica de Enigma-64 - Noctua Systems.
+Interfaz grafica del SPL de Enigma-64 - Noctua Systems.
 
-Organizacion (inspirada en la del proyecto guia, con un modelo propio):
+Una ventana con una pestana por etapa de la cadena: codigo fuente,
+preprocesador, compilador (lexico, sintactico, semantico y ensamblador
+generado), ensamblador (codigo reubicable) y enlazador-cargador (codigo
+absoluto, memoria y ejecucion paso a paso).
 
-    core/       sistema de diseno, bus de eventos y widgets reutilizables
-    servicios/  contratos y adaptadores hacia los modulos de hardware
-    paneles/    un panel independiente por modulo; ninguno importa a otro
-    shell/      la ventana que compone los paneles
+    servicio.py   corre la cadena y prepara los datos de cada pestana (sin tkinter)
+    vistas.py     las pestanas
+    ventana.py    la ventana que las compone
+    tema.py       paleta, tipografias y estilos ttk
 
-Arranque:
-
-    python -m enigma64.ui                            ventana completa
-    python -m enigma64.ui.paneles.panel_memoria      solo el modulo de RAM
-
-Autor: Integrante 5 Maicol Sebastian Olarte Ramirez - Interfaz de usuario
+Arranque:  python -m enigma64.ui   (o python main.py)
 """
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 __all__ = ["__version__"]

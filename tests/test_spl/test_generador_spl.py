@@ -105,7 +105,7 @@ def global_(desplazamiento: int) -> Tuple[str, int]:
     return ("DATOS", desplazamiento)
 
 
-# Tras SP = BP = 0x00400000, ENTER deja BP en 0x00400000 - 8
+# Tras SP = BP = DIRECCION_PILA_INICIAL (0xF0000000), ENTER deja BP en DIRECCION_PILA_INICIAL - 8
 BP_MARCO = DIRECCION_PILA_INICIAL - 8
 
 
@@ -211,11 +211,13 @@ class TestAritmeticaEntera:
         assert evaluar("sizeof(int)") == 8
         assert evaluar("sizeof(v)", globales="int v[10];") == 80
 
-    def test_const_global_se_propaga(self):
+    def test_const_global_se_lee_de_memoria(self):
+        # Sin optimizaciones: una constante con nombre se lee de memoria como cualquier global
         nodo, tablas, _ = compilar_expresion("C * 2", "int", "const int C = 21;")
         asm = generar_programa_expresion(nodo, tablas)
-        assert "LOAD" not in asm.split("HLT")[0]
-        assert evaluar("C * 2", globales="const int C = 21;") == 42
+        assert "LOAD" in asm.split("HLT")[0]
+        assert evaluar("C * 2", globales="const int C = 21;", memoria={global_(0): 21}) == 42
+        assert ejecutar_en_cpu(compilar_expresion_spl("C * 2", "const int C = 21;"))[0] == 42
 
 
 class TestOperadoresDeBits:
@@ -306,7 +308,7 @@ class TestPuntoFlotante:
         ("1.5 - 2.25", -0.75),
         ("1.5 * 2.0", 3.0),
         ("1.0 / 3.0", 1.0 / 3.0),
-        ("2.5 * 4 + 1", 11.0),     # coerción int -> float plegada en compilación
+        ("2.5 * 4 + 1", 11.0),     # coerción int -> float en tiempo de ejecución (FPU_INT_TO_FLOAT)
         ("-(2.5)", -2.5),
         ("1.0e10 * 1.0e10", 1.0e20),
     ])
@@ -510,7 +512,8 @@ class TestCompilacionConContexto:
         assert not c.ok and c.errores[0][0] == etapa
 
     def test_imagen_que_no_cabe_antes_de_la_pila_es_error_del_generador(self):
-        c = compilar_expresion_spl("1.0 + a", "float a;", direccion_base=DIRECCION_PILA_INICIAL - 0x100)
+        # Sin globales: LA (HI16/LO16) no alcanza direcciones por encima de 0x7FFF7FFF
+        c = compilar_expresion_spl("1.0 + 2.0", "", direccion_base=DIRECCION_PILA_INICIAL - 0x100)
         assert not c.ok and c.errores[0][0] == "generador" and "invade la pila" in c.errores[0][2]
 
     def test_mas_de_4_kib_con_fpu_compila(self):
@@ -573,7 +576,7 @@ class TestTrazaPasoAPaso:
         assert all(not p.en_fpu for p in visibles)
         assert len(visibles) == sum(1 for d in c.mapa_pc if d < c.fin_usuario)
         assert len(traza) > len(visibles)
-        assert "0x00200000  ADDI SP, R0, 0x0040" in traza[0].texto()
+        assert "0x00200000  ADDI SP, R0, 0x0001" in traza[0].texto()   # SP = 0xF0000000
 
     def test_registros_de_la_traza(self):
         c = compilar_expresion_spl("40 + 2")

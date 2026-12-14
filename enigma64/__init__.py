@@ -64,7 +64,6 @@ from .cargador import (
     LOADER_WORKSPACE_END,
     LOADER_WORKSPACE_START,
     MAGIC_ENIGMA,
-    MAGIC_OBJETO,
     STACK_START,
     USER_MEM_END,
     USER_MEM_START,
@@ -217,7 +216,6 @@ __all__ = [
     "LOADER_WORKSPACE_START",
     "LOADER_WORKSPACE_END",
     "MAGIC_ENIGMA",
-    "MAGIC_OBJETO",
     # CPU & Unidad de Control FSM
     "CPU",
     "CPUError",
