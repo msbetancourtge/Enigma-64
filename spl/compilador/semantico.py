@@ -672,6 +672,7 @@ class AnalizadorSemantico(VisitanteAST):
     def _registrar_intrinsecas(self) -> None:
         """Registra funciones intrínsecas estándar de E/S MMIO y FPU del entorno SPL."""
         intrinsecas = [
+            FirmaFuncion("print", TIPO_VOID, [("valor", TIPO_STRING)], definida=True, es_intrinseca=True),
             FirmaFuncion("string_log", TIPO_VOID, [("mensaje", TIPO_STRING)], definida=True, es_intrinseca=True),
             FirmaFuncion("print_int", TIPO_VOID, [("valor", TIPO_INT)], definida=True, es_intrinseca=True),
             FirmaFuncion("print_float", TIPO_VOID, [("valor", TIPO_FLOAT)], definida=True, es_intrinseca=True),
@@ -2207,9 +2208,17 @@ class AnalizadorSemantico(VisitanteAST):
 
         for idx, (arg, (_, param_tipo)) in enumerate(zip(nodo.argumentos, firma.parametros), start=1):
             arg_tipo = self._analizar_expresion(arg)
-            nodo.argumentos[idx - 1] = self._compatibilidad_parametro(
-                arg_tipo, param_tipo, arg, arg, idx, nombre_fn
-            )
+            if firma.es_intrinseca and nombre_fn == "print":
+                if arg_tipo not in (TIPO_STRING, TIPO_INT, TIPO_CHAR, TIPO_BOOL, TIPO_ERROR):
+                    self._reportar(
+                        arg,
+                        f"print() solo acepta string, int, char o bool (se recibio '{arg_tipo}')",
+                        simbolo=nombre_fn,
+                    )
+            else:
+                nodo.argumentos[idx - 1] = self._compatibilidad_parametro(
+                    arg_tipo, param_tipo, arg, arg, idx, nombre_fn
+                )
 
         if isinstance(nodo.funcion, Identificador):
             self._anotar(nodo.funcion, firma.retorno, firma)

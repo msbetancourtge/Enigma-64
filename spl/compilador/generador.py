@@ -99,6 +99,9 @@ from spl.compilador.rt_errores import (
     RUTINA_FREE,
     RUTINA_GC_COLLECT,
     RUTINA_HEAP_INIT,
+    RUTINA_PRINT_CHAR,
+    RUTINA_PRINT_INT,
+    RUTINA_PRINT_STR,
     SIMBOLO_HEAP,
     TAMANO_HEAP_DEFECTO,
     TAMANO_HEAP_MAX,
@@ -1389,6 +1392,21 @@ class GeneradorCodigoSPL(VisitanteAST):
         args = nodo.argumentos
         n = len(args)
 
+        if firma is not None and firma.es_intrinseca and nombre in ("print", "string_log", "print_int"):
+            self.generar_expresion(args[0])
+            self.emisor.instr("ADD R1, R5, R0", f"R1 = valor para {nombre}()")
+            tipo_arg = getattr(args[0], "tipo_inferido", "string")
+            if nombre == "print_int" or (nombre == "print" and tipo_arg in ("int", "bool")):
+                self._marcar_runtime(RUTINA_PRINT_INT)
+                self.emisor.instr(f"CALL {RUTINA_PRINT_INT}", "imprimir entero por salida estandar MMIO")
+            elif nombre == "print" and tipo_arg == "char":
+                self._marcar_runtime(RUTINA_PRINT_CHAR)
+                self.emisor.instr(f"CALL {RUTINA_PRINT_CHAR}", "imprimir caracter por salida estandar MMIO")
+            else:
+                self._marcar_runtime(RUTINA_PRINT_STR)
+                self.emisor.instr(f"CALL {RUTINA_PRINT_STR}", "imprimir cadena por salida estandar MMIO")
+            return
+
         if n == 1:
             self.generar_expresion(args[0])
             self.emisor.instr("ADD R1, R5, R0", f"R1 = arg #1 de {nombre}")
@@ -2001,6 +2019,9 @@ def ensamblar_programa_completo(
         RUTINA_CHECK_STACK,
         RUTINA_CHECK_NULL,
         RUTINA_ERROR,
+        RUTINA_PRINT_STR,
+        RUTINA_PRINT_INT,
+        RUTINA_PRINT_CHAR,
     }
     importados_prog = {s.nombre for s in mod_programa.importaciones}
     rutinas_rt = tuple(sorted((set(rutinas_runtime_usadas) | importados_prog) & simbolos_rt_conocidos))
@@ -2024,7 +2045,9 @@ def ensamblar_programa_completo(
 
     # Si el programa o algún módulo del runtime requiere RT_ERROR / RT_CHECK_NULL y nadie lo exporta aún
     todos_importados = {s.nombre for m in modulos for s in m.importaciones} | set(rutinas_rt)
-    necesita_errores = bool(todos_importados & {RUTINA_ERROR, RUTINA_CHECK_NULL})
+    necesita_errores = bool(
+        todos_importados & {RUTINA_ERROR, RUTINA_CHECK_NULL, RUTINA_PRINT_STR, RUTINA_PRINT_INT, RUTINA_PRINT_CHAR}
+    )
     ya_exporta_errores = (
         simbolo_exportado_por(modulos, RUTINA_ERROR)
         and (RUTINA_CHECK_NULL not in todos_importados or simbolo_exportado_por(modulos, RUTINA_CHECK_NULL))

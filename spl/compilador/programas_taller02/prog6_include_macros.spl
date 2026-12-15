@@ -1,0 +1,19 @@
+/* ============================================================================
+ * Programa 6: Demostracion de #include con macros en archivo .h externo
+ * ============================================================================ */
+
+#include "constantes_demo.h"
+
+int resultado_macros = 0;
+
+int escalar(int valor) {
+    return valor * FACTOR_ESCALA + OFFSET_BASE;
+}
+
+int main() {
+    resultado_macros = escalar(8);
+    print(SALUDO_MACRO);
+    print(resultado_macros);
+    print("\n");
+    return resultado_macros;
+}

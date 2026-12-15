@@ -92,6 +92,11 @@ class Tabla(ttk.Frame):
         for fila in filas:
             self.arbol.insert("", "end", values=[str(celda) for celda in fila])
 
+    def agregar(self, fila: Sequence[object]) -> None:
+        item = self.arbol.insert("", "end", values=[str(celda) for celda in fila])
+        self.arbol.see(item)
+        self.arbol.selection_set(item)
+
     def filas(self) -> list:
         return [self.arbol.item(i, "values") for i in self.arbol.get_children()]
 
@@ -349,22 +354,33 @@ class VistaEnsamblador(ttk.Frame):
 # ---------------------------------------------------------------------------
 
 class VistaEnlazador(ttk.Frame):
-    def __init__(self, maestro, direccion: tk.StringVar, al_enlazar: Callable[[], None],
-                 al_ejecutar: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        maestro,
+        direccion: tk.StringVar,
+        al_enlazar: Callable[[], None],
+        al_ejecutar: Callable[[], None],
+        al_paso: Optional[Callable[[], None]] = None,
+        al_reiniciar: Optional[Callable[[], None]] = None,
+    ) -> None:
         super().__init__(maestro, padding=8)
         _titulo(self, "Enlazador-Cargador: codigo binario absoluto",
                 "El enlazador ubica los modulos en la direccion de carga elegida, resuelve los simbolos y "
-                "aplica las reubicaciones; el cargador deposita la imagen absoluta en la RAM. Cambie la "
-                "direccion y pulse 'Enlazar y cargar' para ver el mismo programa en otra posicion.")
+                "aplica las reubicaciones; el cargador deposita la imagen absoluta en la RAM. Puede correr "
+                "el programa completo o avanzar instruccion por instruccion (1 en 1).")
         barra = ttk.Frame(self, padding=(0, 6))
         barra.pack(fill="x")
         ttk.Label(barra, text="Direccion de carga:", style="TenueNoche.TLabel").pack(side="left")
         ttk.Entry(barra, textvariable=direccion, width=14).pack(side="left", padx=6)
         ttk.Button(barra, text="Enlazar y cargar", command=al_enlazar).pack(side="left")
-        ttk.Button(barra, text="Ejecutar (traza paso a paso)", style="Primario.TButton",
-                   command=al_ejecutar).pack(side="left", padx=6)
+        ttk.Button(barra, text="Ejecutar todo", style="Primario.TButton",
+                   command=al_ejecutar).pack(side="left", padx=(6, 4))
+        if al_paso is not None:
+            ttk.Button(barra, text="Paso (1 instr.)", command=al_paso).pack(side="left", padx=4)
+        if al_reiniciar is not None:
+            ttk.Button(barra, text="Reiniciar CPU", command=al_reiniciar).pack(side="left", padx=4)
         self.con_fpu = tk.BooleanVar(value=False)
-        ttk.Checkbutton(barra, text="Mostrar los pasos dentro de la FPU", variable=self.con_fpu,
+        ttk.Checkbutton(barra, text="Mostrar pasos internos (FPU/RT)", variable=self.con_fpu,
                         style="TCheckbutton").pack(side="left", padx=10)
         self.carga = ttk.Label(self, text="", style="TenueNoche.TLabel", font=mono(10))
         self.carga.pack(fill="x", pady=(0, 6))
@@ -422,11 +438,22 @@ class VistaEnlazador(ttk.Frame):
         panel.add(marco_traza, weight=3)
         self.cuaderno.add(ejecucion, text="Ejecucion")
 
+        terminal_tab = ttk.Frame(self.cuaderno, padding=6)
+        ttk.Label(
+            terminal_tab,
+            text="Salida estandar del programa (sin registros ni banderas):",
+            style="TenueNoche.TLabel",
+        ).pack(anchor="w", pady=(0, 6))
+        self.terminal = TextoMono(terminal_tab, alto=18, ajustar=True)
+        self.terminal.pack(fill="both", expand=True)
+        self.cuaderno.add(terminal_tab, text="Terminal (salida estandar)")
+
     def mostrar(self, resultado: ResultadoPipeline, carga: Optional[ResultadoCarga]) -> None:
         enlace = resultado.enlace
         self.globales.fijar([])
         self.traza.fijar([])
-        self.resumen_ejecucion.configure(text="Pulse 'Ejecutar' para correr el programa cargado.")
+        self.terminal.fijar("")
+        self.resumen_ejecucion.configure(text="Pulse 'Ejecutar todo' o 'Paso (1 instr.)' para correr el programa cargado.")
         if enlace is None:
             mensaje = _no_disponible(resultado, "enlazador")
             self.carga.configure(text="Sin imagen enlazada.")
@@ -447,19 +474,19 @@ class VistaEnlazador(ttk.Frame):
             ))
             self.memoria.fijar(carga.volcado_ram)
 
-    def mostrar_ejecucion(self, ejecucion) -> None:
+    def mostrar_ejecucion(self, ejecucion, *, seleccionar_pestana: bool = True) -> None:
         pasos = ejecucion.traza if self.con_fpu.get() else ejecucion.resumir_traza()
         ocultos = len(ejecucion.traza) - len(pasos)
         recortados = max(0, len(pasos) - MAX_FILAS_TRAZA)
         notas = []
         if ocultos:
-            notas.append(f"{ocultos} pasos dentro de la FPU ocultos")
+            notas.append(f"{ocultos} pasos internos (FPU/RT) ocultos")
         if recortados:
             notas.append(f"se muestran los primeros {MAX_FILAS_TRAZA} pasos")
         self.resumen_ejecucion.configure(text=(
             f"R5 (RV) = 0x{ejecucion.r5_bits:016X} = {ejecucion.valor_retorno}   ·   "
             f"{ejecucion.instrucciones_ejecutadas} instrucciones, {ejecucion.ciclos} ciclos   ·   "
-            f"{'detenida en HLT' if ejecucion.detenido else 'sin HLT'}"
+            f"{'detenida en HLT' if ejecucion.detenido else 'en ejecucion (paso a paso)'}"
             + (f"   ·   {'; '.join(notas)}" if notas else "")
         ))
         self.globales.fijar([(n, t, f"0x{d:08X}", v) for n, t, d, v in ejecucion.globales_en_ram])
@@ -470,7 +497,21 @@ class VistaEnlazador(ttk.Frame):
                          else f"0x{paso.registros[r]:08X}" for r in ("R1", "R2", "R3", "R4", "R5", "SP", "BP")]
             filas.append((paso.numero, f"0x{paso.pc:08X}", paso.instruccion, banderas, *registros))
         self.traza.fijar(filas)
-        self.cuaderno.select(4)
+        if filas:
+            ultimo = self.traza.arbol.get_children()[-1]
+            self.traza.arbol.see(ultimo)
+            self.traza.arbol.selection_set(ultimo)
+        self.terminal.fijar(ejecucion.salida_mmio)
+        if seleccionar_pestana:
+            self.cuaderno.select(4)
+
+    def limpiar_ejecucion(self) -> None:
+        self.globales.fijar([])
+        self.traza.fijar([])
+        self.terminal.fijar("")
+        self.resumen_ejecucion.configure(
+            text="CPU reiniciada. Pulse 'Paso (1 instr.)' o 'Ejecutar todo'."
+        )
 
 
 # ---------------------------------------------------------------------------

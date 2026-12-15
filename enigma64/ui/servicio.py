@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import spl.compilador.lexer as modulo_lexer
-from enigma64 import CPU, BancoRegistros, CargadorEnigma, RAMMemory
+from enigma64 import CPU, BancoRegistros, CargadorEnigma, Perifericos, RAMMemory
 from enigma64.ensamblador import listar_instrucciones
 from enigma64.runtime import (
     SIMBOLO_ESTADO_HEAP,
@@ -32,8 +32,18 @@ from enigma64.runtime import (
     verificar_invariantes,
 )
 from spl.compilador.ast_nodos import CAMPOS_ANOTACION, EspecificadorTipo, NodoAST, formatear_ast
-from spl.compilador.compilador import CompiladorSPL, ResultadoCompilacion, ResultadoEjecucion
-from spl.compilador.generador import DIRECCION_BASE_CODIGO, SIMBOLO_DISPLAY
+from spl.compilador.compilador import (
+    CompiladorSPL,
+    PasoEjecucionCPU,
+    ResultadoCompilacion,
+    ResultadoEjecucion,
+)
+from spl.compilador.generador import (
+    DIRECCION_BASE_CODIGO,
+    REGISTROS_TRAZA,
+    SIMBOLO_DISPLAY,
+    interpretar_valor,
+)
 from spl.compilador.rt_errores import TAMANO_HEAP_DEFECTO
 from spl.compilador.lexer import PALABRAS_RESERVADAS, CompiladorLexer
 from spl.compilador.parser import CompiladorParser
@@ -519,6 +529,108 @@ def ejecutar(resultado: ResultadoPipeline, max_instrucciones: int = 2_000_000) -
     )
 
 
+class SesionCPU:
+    """Sesion interactiva de la CPU Enigma-64 para ejecutar instruccion por instruccion."""
+
+    def __init__(self, resultado: ResultadoPipeline) -> None:
+        if not resultado.ok or resultado.compilacion.binario_e64 is None:
+            raise ValueError("No se puede iniciar la CPU con un programa con errores.")
+        self.resultado = resultado
+        self.compilacion = resultado.compilacion
+        self.ram = RAMMemory()
+        self.banco = BancoRegistros()
+        self.perifericos = Perifericos()
+        self.cpu = CPU(ram=self.ram, banco=self.banco, perifericos=self.perifericos)
+        self.cargador = CargadorEnigma(ram=self.ram, banco=self.banco, cpu=self.cpu)
+        self.cargador.cargar_binario(
+            self.compilacion.binario_e64,
+            direccion_destino=self.compilacion.direccion_base,
+            configurar_cpu=True,
+        )
+        self._fin_usuario = CompiladorSPL._limite_codigo_usuario(self.compilacion)
+        self.traza: List[PasoEjecucionCPU] = []
+        self.instrucciones_ejecutadas: int = 0
+
+    @property
+    def detenido(self) -> bool:
+        return self.cpu.detenido
+
+    @property
+    def salida_estandar(self) -> str:
+        return self.perifericos.pantalla.obtener_texto().rstrip()
+
+    def paso(self) -> Optional[PasoEjecucionCPU]:
+        """Ejecuta exactamente una instruccion de la CPU y la agrega a la traza."""
+        if self.cpu.detenido:
+            return None
+        pc_actual = self.banco.pc
+        self.cpu.paso_instruccion()
+        self.instrucciones_ejecutadas += 1
+        snap = self.banco.snapshot()
+        regs_snap = snap.get("registros", {})
+        nombres_map = {"SP": "R6", "BP": "R7"}
+        regs_vals = {
+            r: int(regs_snap.get(nombres_map.get(r, r), {}).get("valor", 0))
+            for r in REGISTROS_TRAZA
+        }
+        registro_paso = PasoEjecucionCPU(
+            numero=self.instrucciones_ejecutadas,
+            pc=pc_actual,
+            instruccion=self.compilacion.instruccion_en(pc_actual),
+            en_fpu=pc_actual >= self._fin_usuario,
+            registros=regs_vals,
+            banderas=dict(snap.get("banderas", {})),
+            detenido=self.cpu.detenido,
+        )
+        self.traza.append(registro_paso)
+        return registro_paso
+
+    def estado_actual(self) -> ResultadoEjecucion:
+        """Instantanea compatible con ResultadoEjecucion del estado actual de la CPU."""
+        snap = self.banco.snapshot()
+        regs_snap = snap.get("registros", {})
+        regs_dict = {
+            f"R{i}": int(regs_snap.get(f"R{i}", {}).get("valor", 0))
+            for i in range(8)
+        }
+        regs_dict["PC"] = self.banco.pc
+        regs_dict["SR"] = self.banco.sr
+        r5_bits = self.banco.leer(5)
+        tipo_ret = self.compilacion.tipo_retorno
+        valor_ret = None if tipo_ret == "void" else interpretar_valor(tipo_ret, r5_bits)
+
+        globales_ram = []
+        for g in self.compilacion.globales:
+            if g.tipo.es_escalar and not g.tipo.es_tda:
+                dir_abs = self.compilacion.direccion_datos + g.desplazamiento
+                dato, _ = self.ram.mem_read(dir_abs, 8)
+                val_interp = None if dato is None else interpretar_valor(str(g.tipo), dato)
+                globales_ram.append((g.nombre, str(g.tipo), dir_abs, val_interp))
+
+        return ResultadoEjecucion(
+            compilacion=self.compilacion,
+            valor_retorno=valor_ret,
+            r5_bits=r5_bits,
+            registros_finales=regs_dict,
+            banderas_finales=dict(snap.get("banderas", {})),
+            ciclos=self.cpu.ciclos,
+            instrucciones_ejecutadas=self.instrucciones_ejecutadas,
+            detenido=self.cpu.detenido,
+            ram=self.ram,
+            cargador=self.cargador,
+            volcado_binario_ram="",
+            traza=list(self.traza),
+            globales_en_ram=globales_ram,
+            salida_mmio=self.salida_estandar,
+            perifericos=self.perifericos,
+        )
+
+
+def iniciar_sesion(resultado: ResultadoPipeline) -> SesionCPU:
+    """Crea una sesion paso a paso lista para ejecutar desde la primera instruccion."""
+    return SesionCPU(resultado)
+
+
 # ---------------------------------------------------------------------------
 # Inspeccion del Entorno de Ejecucion (RTE): Pila, Monticulo, GC y MMIO
 # ---------------------------------------------------------------------------
@@ -695,6 +807,7 @@ __all__ = [
     "ResultadoCarga",
     "ResultadoPipeline",
     "ResumenRTE",
+    "SesionCPU",
     "arbol_anotado",
     "cargar",
     "compilar",
@@ -703,5 +816,6 @@ __all__ = [
     "filas_mapa",
     "filas_reubicaciones",
     "filas_simbolos",
+    "iniciar_sesion",
     "inspeccionar_rte",
 ]

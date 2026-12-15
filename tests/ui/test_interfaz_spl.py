@@ -9,6 +9,8 @@ Pruebas de la interfaz del SPL de Enigma-64.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import inspect
 
 import pytest
@@ -31,6 +33,7 @@ def test_hay_cinco_ejemplos():
     assert [nombre for nombre, _ in EJEMPLOS] == [
         "prog1_euclides.spl", "prog2_newton_ieee754.spl", "prog3_vectores_busqueda.spl",
         "prog4_matrices_2d.spl", "prog5_tda_registros.spl",
+        "prog6_include_macros.spl", "prog7_hola_mundo.spl",
     ]
 
 
@@ -40,10 +43,11 @@ def test_cada_pestana_recibe_su_etapa(ruta):
     assert r.ok and r.errores == []
     assert all(r.estado_de(clave) == "ok" for clave, _ in ETAPAS)
 
-    # Preprocesador: una fila por linea del .pre, con su origen en el fuente
+    # Preprocesador: una fila por linea del .pre, con su origen en el fuente (o en su .h incluido)
     texto_pre = r.compilacion.preprocesamiento.texto.splitlines()
     assert [t for _, _, t in r.lineas_pre] == texto_pre
-    assert all(origen.startswith(ruta.name + ":") for _, origen, _ in r.lineas_pre)
+    origenes_validos = {ruta.name, *[Path(inc).name for inc in r.incluidos]}
+    assert all(origen.split(":", 1)[0] in origenes_validos for _, origen, _ in r.lineas_pre)
 
     # Lexico: cada token con la expresion regular de la regla que lo produjo
     assert r.tokens and all(t.patron for t in r.tokens)
@@ -204,3 +208,36 @@ def test_un_error_se_muestra_en_la_pestana_de_codigo(ventana):
     assert ventana.etapas["sintactico"][0].cget("text").startswith("✗")
     assert ventana.etapas["enlazador"][0].cget("text").startswith("·")
     assert ventana.enlazador.imagen.obtener().startswith("No disponible")
+
+
+def test_ejecucion_paso_a_paso_uno_en_uno_y_terminal_estandar(ventana):
+    ventana.elegir_ejemplo("prog7_hola_mundo.spl")
+    r = ventana.compilar()
+    assert r.ok
+
+    # Avanzar de 1 en 1 instruccion
+    p1 = ventana.ejecutar_paso()
+    assert p1 is not None and p1.numero == 1
+    assert len(ventana.enlazador.traza.filas()) == 1
+
+    p2 = ventana.ejecutar_paso()
+    assert p2 is not None and p2.numero == 2
+    assert len(ventana.enlazador.traza.filas()) == 2
+
+    # Reiniciar limpia traza y terminal
+    ventana.reiniciar_cpu()
+    assert ventana.enlazador.traza.filas() == []
+    assert ventana.enlazador.terminal.obtener() == ""
+
+    # Ejecutar completo imprime 'Hola mundo' limpio en la terminal estandar
+    ventana.ejecutar()
+    assert ventana.enlazador.terminal.obtener().strip() == "Hola mundo"
+
+
+def test_programa_include_macros_externas_y_salida(ventana):
+    ventana.elegir_ejemplo("prog6_include_macros.spl")
+    r = ventana.compilar()
+    assert r.ok
+    assert any("constantes_demo.h" in inc for inc in r.incluidos)
+    ventana.ejecutar()
+    assert ventana.enlazador.terminal.obtener().strip() == "Resultado con #include: 34"

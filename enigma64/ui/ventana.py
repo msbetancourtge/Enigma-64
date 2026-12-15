@@ -57,6 +57,7 @@ class VentanaEnigma(tk.Tk):
 
         self.ruta: Optional[Path] = None
         self.resultado: Optional[servicio.ResultadoPipeline] = None
+        self.sesion_cpu: Optional[servicio.SesionCPU] = None
         self.direccion = tk.StringVar(value=f"0x{servicio.DIRECCION_BASE_CODIGO:08X}")
         self.modo_acceso = tk.StringVar(value="enlaces")
         self.politica_heap = tk.StringVar(value="first-fit")
@@ -69,7 +70,14 @@ class VentanaEnigma(tk.Tk):
         self.preprocesador = VistaPreprocesador(self.cuaderno)
         self.compilador = VistaCompilador(self.cuaderno)
         self.ensamblador = VistaEnsamblador(self.cuaderno)
-        self.enlazador = VistaEnlazador(self.cuaderno, self.direccion, self.enlazar_y_cargar, self.ejecutar)
+        self.enlazador = VistaEnlazador(
+            self.cuaderno,
+            self.direccion,
+            self.enlazar_y_cargar,
+            self.ejecutar,
+            al_paso=self.ejecutar_paso,
+            al_reiniciar=self.reiniciar_cpu,
+        )
         self.rte = VistaRTE(
             self.cuaderno,
             self.modo_acceso,
@@ -80,10 +88,12 @@ class VentanaEnigma(tk.Tk):
         )
         for atributo, texto in PESTANAS:
             self.cuaderno.add(getattr(self, atributo), text=texto)
+        self.cuaderno.hide(self.rte)
         self._construir_barra_estado()
 
         self.bind_all("<Control-Return>", lambda _e: self.compilar())
         self.bind_all("<Command-Return>", lambda _e: self.compilar())
+        self.bind_all("<F10>", lambda _e: self.ejecutar_paso())
         if servicio.EJEMPLOS:
             self.elegir_ejemplo(servicio.EJEMPLOS[0][0])
 
@@ -189,6 +199,7 @@ class VentanaEnigma(tk.Tk):
         finally:
             self.config(cursor="")
         self.resultado = resultado
+        self.sesion_cpu = None
         self.fuente.mostrar(resultado)
         self.preprocesador.mostrar(resultado)
         self.compilador.mostrar(resultado)
@@ -220,10 +231,43 @@ class VentanaEnigma(tk.Tk):
             return
         finally:
             self.config(cursor="")
+        self.sesion_cpu = None
         self.enlazador.mostrar_ejecucion(ejecucion)
         self.rte.mostrar_rte(servicio.inspeccionar_rte(ejecucion))
         self.cuaderno.select(self.enlazador)
         self._estado(f"Ejecucion terminada: R5 = {ejecucion.valor_retorno}.")
+
+    def ejecutar_paso(self) -> Optional[servicio.PasoEjecucionCPU]:
+        """Ejecuta exactamente una instruccion en la CPU Enigma-64."""
+        if self.resultado is None or not self.resultado.ok:
+            messagebox.showinfo("Paso a paso", "Compile primero un programa sin errores.")
+            return None
+        if self.sesion_cpu is None:
+            self.sesion_cpu = servicio.iniciar_sesion(self.resultado)
+            self.enlazador.limpiar_ejecucion()
+        if self.sesion_cpu.detenido:
+            self._estado("La CPU ya llego a HLT. Pulse 'Reiniciar CPU' para correr de nuevo.")
+            return None
+        paso = self.sesion_cpu.paso()
+        estado = self.sesion_cpu.estado_actual()
+        pestana_actual = self.enlazador.cuaderno.index("current")
+        seleccionar = pestana_actual not in (4, 5)
+        self.enlazador.mostrar_ejecucion(estado, seleccionar_pestana=seleccionar)
+        self.rte.mostrar_rte(servicio.inspeccionar_rte(estado))
+        if paso is not None:
+            if estado.detenido:
+                self._estado(f"Paso {paso.numero}: {paso.instruccion}  ·  CPU detenida en HLT (R5 = {estado.valor_retorno}).")
+            else:
+                self._estado(f"Paso {paso.numero}: PC=0x{paso.pc:08X}  {paso.instruccion}")
+        return paso
+
+    def reiniciar_cpu(self) -> None:
+        """Reinicia la sesion paso a paso de la CPU al inicio del programa."""
+        self.sesion_cpu = None
+        self.enlazador.limpiar_ejecucion()
+        if self.resultado is not None and self.resultado.ok:
+            self.rte.mostrar_compilacion(self.resultado)
+        self._estado("CPU reiniciada. Pulse 'Paso (1 instr.)' o 'Ejecutar todo'.")
 
     def compilar_y_ejecutar_rte(self) -> None:
         resultado = self.compilar()
