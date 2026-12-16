@@ -107,6 +107,7 @@ from spl.compilador.ast_nodos import (
     TipoRef,
     VisitanteAST,
 )
+from spl.compilador.bibliotecas import normalizar_nombre_biblioteca
 from spl.compilador.tablas import GestorTablasSimbolos
 
 # ---------------------------------------------------------------------------
@@ -426,6 +427,8 @@ class FirmaFuncion:
     # 'extern': el código está en otro módulo objeto (.tobj); el enlazador
     # resuelve FN_<nombre>. Si el archivo la define después, deja de ser externa.
     es_externa: bool = False
+    # extern "libreria" ...: nombre canónico de la biblioteca que la define (o None)
+    biblioteca: Optional[str] = None
     tam_locales: int = 0
     simbolos_parametros: List[SimboloVariable] = field(default_factory=list)
     simbolos_locales: List[SimboloVariable] = field(default_factory=list)
@@ -568,7 +571,8 @@ class TablaSimbolosSemantica:
             for fn in funcs_usuario:
                 params = ", ".join(f"{t} {n or '_'}" for n, t in fn.parametros)
                 if fn.es_externa and not fn.definida:
-                    lineas.append(f"  - {fn.retorno} {fn.nombre}({params}) [extern: modulo precompilado .tobj]")
+                    origen = f"{fn.biblioteca}.tobj" if fn.biblioteca else "modulo precompilado .tobj"
+                    lineas.append(f"  - {fn.retorno} {fn.nombre}({params}) [extern: {origen}]")
                     continue
                 estado = "definida" if fn.definida else "solo prototipo"
                 lineas.append(
@@ -686,6 +690,16 @@ class AnalizadorSemantico(VisitanteAST):
         ]
         for firma in intrinsecas:
             self.tabla.funciones[firma.nombre] = firma
+
+    def _biblioteca_extern(self, nodo: DefinicionFuncion) -> Optional[str]:
+        """Nombre canónico de ``extern "libreria"`` (None si no nombra o si es inválido, que se reporta)."""
+        if nodo.biblioteca is None:
+            return None
+        try:
+            return normalizar_nombre_biblioteca(nodo.biblioteca)
+        except ValueError as exc:
+            self._reportar(nodo, str(exc), simbolo=nodo.nombre)
+            return None
 
     def _reportar(self, nodo: NodoAST, mensaje: str, simbolo: str = "") -> None:
         self.errores.append(
@@ -1483,10 +1497,22 @@ class AnalizadorSemantico(VisitanteAST):
             firma = previa
             if nodo.es_externa and not firma.definida:
                 firma.es_externa = True
+                biblioteca = self._biblioteca_extern(nodo)
+                if biblioteca is not None:
+                    if firma.biblioteca is not None and firma.biblioteca != biblioteca:
+                        self._reportar(
+                            nodo,
+                            f"la funcion extern '{nodo.nombre}' ya se declaro en la biblioteca "
+                            f"'{firma.biblioteca}', no puede venir tambien de '{biblioteca}'",
+                            simbolo=nodo.nombre,
+                        )
+                        return TIPO_ERROR
+                    firma.biblioteca = biblioteca
             if not nodo.es_prototipo:
                 firma.parametros = params_resueltos
                 firma.definida = True
                 firma.es_externa = False   # definida aquí: el módulo la exporta
+                firma.biblioteca = None
                 firma.linea = nodo.linea
                 firma.columna = nodo.columna
         else:
@@ -1496,6 +1522,7 @@ class AnalizadorSemantico(VisitanteAST):
                 parametros=params_resueltos,
                 definida=not nodo.es_prototipo,
                 es_externa=nodo.es_externa,
+                biblioteca=self._biblioteca_extern(nodo) if nodo.es_externa else None,
                 linea=nodo.linea,
                 columna=nodo.columna,
                 profundidad=PROFUNDIDAD_PRIMER_NIVEL,

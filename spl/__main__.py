@@ -78,6 +78,15 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Con --spl: enlaza una biblioteca precompilada que define funciones 'extern' (se puede repetir).",
     )
     parser.add_argument(
+        "-L",
+        "--dir-bibliotecas",
+        action="append",
+        default=[],
+        metavar="CARPETA",
+        help=("Con --spl: carpeta extra donde buscar las bibliotecas de 'extern \"nombre\"' (se puede repetir); "
+              "siempre se buscan tambien la carpeta del .spl y la de bibliotecas del proyecto"),
+    )
+    parser.add_argument(
         "--emitir-pre",
         action="store_true",
         help="Escribe el archivo precompilado .pre junto al fuente.",
@@ -140,6 +149,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             politica_heap=args.politica_heap,
             tam_heap=args.tam_heap,
             bibliotecas=args.enlazar,
+            dirs_bibliotecas=args.dir_bibliotecas,
         )]
     elif args.rte is not None:
         if args.rte == "todos":

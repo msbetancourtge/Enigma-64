@@ -245,7 +245,9 @@ def compilar(
     """
     Compila el texto del editor. Si vino de un archivo, sus #include se buscan
     tambien en la carpeta de ese archivo. `bibliotecas` son modulos precompilados
-    (.tobj) que definen las funciones 'extern' del programa.
+    (.tobj) que definen las funciones 'extern' del programa; las que el codigo
+    nombra con extern "libreria" se buscan solas (carpeta del archivo y la de
+    bibliotecas del proyecto).
     """
     nombre = ruta.name if ruta is not None else "fuente.spl"
     dirs = [str(ruta.parent)] if ruta is not None else None
@@ -256,6 +258,7 @@ def compilar(
         politica_heap=politica_heap,
         tam_heap=tam_heap,
         bibliotecas=bibliotecas,
+        dirs_bibliotecas=dirs,   # extern "libreria": se busca junto al archivo abierto
     ).compilar_texto(fuente)
 
     pre = compilacion.preprocesamiento

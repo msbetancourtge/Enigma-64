@@ -195,10 +195,12 @@ class OrquestadorSPL:
         politica_heap: str = "first-fit",
         tam_heap: int = TAMANO_HEAP_DEFECTO,
         bibliotecas: Optional[Sequence[Union[str, Path]]] = None,
+        dirs_bibliotecas: Optional[Sequence[Union[str, Path]]] = None,
     ) -> ResultadoCompilacionPipeline:
         """
         Etapas 1 a 4 sobre un archivo .spl (o un texto, con es_archivo=False).
-        `bibliotecas` son módulos precompilados (.tobj) que definen sus funciones 'extern'.
+        `bibliotecas` son módulos precompilados (.tobj) que definen sus funciones 'extern';
+        `dirs_bibliotecas` son carpetas extra donde buscar las de 'extern "nombre"'.
         """
         compilador = CompiladorSPL(
             dirs_inclusion=self.dirs_inclusion,
@@ -207,6 +209,7 @@ class OrquestadorSPL:
             politica_heap=politica_heap,
             tam_heap=tam_heap,
             bibliotecas=bibliotecas,
+            dirs_bibliotecas=dirs_bibliotecas,
         )
         opciones = dict(emitir_pre=emitir_pre, ruta_salida_pre=ruta_salida_pre,
                         ruta_salida_asm=ruta_salida_asm, incluir_fpu_en_binario=incluir_fpu)

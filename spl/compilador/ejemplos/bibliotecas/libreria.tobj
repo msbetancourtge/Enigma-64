@@ -1,11 +1,11 @@
 ; libreria.tobj - biblioteca SPL precompilada (modulo objeto reubicable de Enigma-64)
 ; Generada desde libreria.spl con: python -m spl.compilador <fuente>.spl --compilar-modulo
 ; Para usarla, declare en el programa:
-;   extern function int sumar(int a, int b);
-;   extern function int cuadrado(int x);
-;   extern function int siguiente_id();
-;   extern function void saludar();
-; y enlace: python -m spl.compilador programa.spl --enlazar libreria.tobj --ejecutar
+;   extern "libreria" function int sumar(int a, int b);
+;   extern "libreria" function int cuadrado(int x);
+;   extern "libreria" function int siguiente_id();
+;   extern "libreria" function void saludar();
+; y el compilador busca libreria.tobj solo (carpeta del programa, -L CARPETA o la de bibliotecas del proyecto); sin el nombre entre comillas, enlace con --enlazar libreria.tobj
 
 [MODULO] libreria
 

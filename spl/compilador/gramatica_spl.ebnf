@@ -22,7 +22,8 @@ Inicializador ::= Expresion | '{' Inicializador ( ',' Inicializador )* ','? '}'
 /* 3. Funciones (definicion o prototipo) */
 DeclaracionFuncion ::= 'function'? EspecificadorTipo ID '(' ( Parametro ( ',' Parametro )* )? ')' ( Bloque | ';' )
 /* Prototipo de una función de un módulo precompilado (.tobj); solo en el nivel superior */
-DeclaracionExtern ::= 'extern' 'function'? EspecificadorTipo ID '(' ( Parametro ( ',' Parametro )* )? ')' ';'
+DeclaracionExtern ::= 'extern' STRING? 'function'? EspecificadorTipo ID '(' ( Parametro ( ',' Parametro )* )? ')' ';'
+   /* STRING opcional: nombre de la biblioteca (extern "libreria" int f(int x);): el compilador busca libreria.tobj */
 Parametro ::= EspecificadorTipo ID? DimensionesAbiertas
 
 /* 4. Sentencias y procedimientos anidados */

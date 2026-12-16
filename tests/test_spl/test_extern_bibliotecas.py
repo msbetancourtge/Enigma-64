@@ -168,7 +168,7 @@ class TestModoBiblioteca:
         comp = CompiladorSPL(modo_biblioteca=True, nombre_biblioteca="libreria").compilar_texto(LIBRERIA)
         ruta = CompiladorSPL.guardar_biblioteca(comp, tmp_path / "libreria.tobj")
         texto = Path(ruta).read_text(encoding="utf-8")
-        assert "extern function int sumar(int a, int b);" in texto   # el encabezado documenta las firmas
+        assert 'extern "libreria" function int sumar(int a, int b);' in texto   # el encabezado documenta las firmas
         assert ModuloObjeto.desde_archivo(ruta) == comp.modulo_biblioteca
 
     def test_guardar_exige_extension_tobj(self, tmp_path):
@@ -294,3 +294,232 @@ class TestCLI:
         fuente_prog.write_text(PROGRAMA, encoding="utf-8")
         assert cli_compilador([str(fuente_prog), "--ejecutar", "--sin-asm"]) == 1
         assert "no la exporta ninguna biblioteca" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# extern "libreria": la biblioteca se nombra en el código y el compilador la busca
+# ---------------------------------------------------------------------------
+
+PROGRAMA_NOMBRADO = PROGRAMA.replace("extern function", 'extern "matlib" function')
+
+
+def _guardar(fuente: str, ruta: Path, nombre: str = None) -> Path:
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    guardar_modulo_tobj(_biblioteca(fuente, nombre or ruta.stem), ruta)
+    return ruta
+
+
+def _escribir(ruta: Path, texto: str) -> Path:
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    ruta.write_text(texto, encoding="utf-8")
+    return ruta
+
+
+def _ejecutar_archivo(ruta: Path, **kw):
+    compilador = CompiladorSPL(**kw)
+    comp = compilador.compilar_archivo(ruta)
+    return compilador, comp
+
+
+class TestNombreDeBiblioteca:
+    def test_normalizacion(self):
+        from spl.compilador.bibliotecas import normalizar_nombre_biblioteca as norm
+        assert norm("libreria") == "libreria"
+        assert norm(" libreria.tobj ") == "libreria"
+        assert norm("mate/vectores") == "mate/vectores"
+        assert norm("Mate/Vec.TOBJ") == "Mate/Vec"
+
+    @pytest.mark.parametrize("nombre", ["", "   ", "/etc/x", "C:/x", "../x", "a/../b", "./x",
+                                        "a\\b", "carpeta/", ".tobj"])
+    def test_nombres_invalidos(self, nombre):
+        from spl.compilador.bibliotecas import normalizar_nombre_biblioteca as norm
+        with pytest.raises(ValueError):
+            norm(nombre)
+
+
+class TestSintaxisExternNombrado:
+    def test_se_reconoce_con_y_sin_function(self):
+        ast, errores = CompiladorParser().analizar(
+            'extern "libreria" function int f(int a);\nextern "libreria" int g();\n'
+            "function int main() { return f(1) + g(); }")
+        assert not errores
+        externas = [f for f in ast.declaraciones if getattr(f, "es_externa", False)]
+        assert [(f.nombre, f.biblioteca) for f in externas] == [("f", "libreria"), ("g", "libreria")]
+
+    def test_extern_sin_nombre_no_lleva_biblioteca(self):
+        ast, errores = CompiladorParser().analizar("extern int f();\nfunction int main() { return f(); }")
+        assert not errores
+        assert ast.declaraciones[0].biblioteca is None
+
+    def test_el_nombre_debe_ser_una_cadena(self):
+        _ast, errores = CompiladorParser().analizar("extern libreria int f();\nfunction int main() { return 0; }")
+        assert errores
+
+    def test_nombre_invalido_es_error_semantico(self):
+        comp = CompiladorSPL().compilar_texto('extern "../x" int f();\nfunction int main() { return f(); }')
+        assert not comp.ok
+        assert any(e.etapa == "semantico" and "'..'" in e.mensaje for e in comp.errores)
+
+    def test_misma_funcion_en_dos_bibliotecas_distintas(self):
+        comp = CompiladorSPL().compilar_texto(
+            'extern "a" int f();\nextern "b" int f();\nfunction int main() { return f(); }')
+        assert any(e.etapa == "semantico" and e.linea == 2 and "'a'" in e.mensaje for e in comp.errores)
+
+    def test_repetir_la_misma_biblioteca_es_valido(self):
+        comp = CompiladorSPL().compilar_texto(
+            'extern "libreria" int sumar(int a, int b);\nextern "libreria.tobj" int sumar(int a, int b);\n'
+            "function int main() { return sumar(1, 2); }")
+        assert comp.ok, [str(e) for e in comp.errores]
+
+    def test_el_informe_semantico_muestra_la_biblioteca(self):
+        comp = CompiladorSPL().compilar_texto(
+            'extern "libreria" int sumar(int a, int b);\nfunction int main() { return sumar(1, 2); }')
+        assert "[extern: libreria.tobj]" in comp.resultado_semantico.tabla.generar_informe()
+
+
+class TestBusquedaDeBibliotecas:
+    def test_se_encuentra_junto_al_programa(self, tmp_path):
+        _guardar(LIBRERIA, tmp_path / "matlib.tobj")
+        prog = _escribir(tmp_path / "actual.spl", PROGRAMA_NOMBRADO)
+        compilador, comp = _ejecutar_archivo(prog)
+        assert comp.ok, [str(e) for e in comp.errores]
+        assert [m.nombre for m in comp.bibliotecas] == ["matlib"]
+        assert compilador.ejecutar(comp).valor_retorno == 13
+
+    def test_con_extension_y_en_subcarpeta(self, tmp_path):
+        _guardar(LIBRERIA, tmp_path / "libs" / "mate" / "matlib.tobj")
+        prog = _escribir(tmp_path / "actual.spl",
+                         PROGRAMA.replace("extern function", 'extern "libs/mate/matlib.tobj" function'))
+        compilador, comp = _ejecutar_archivo(prog)
+        assert comp.ok, [str(e) for e in comp.errores]
+        assert compilador.ejecutar(comp).valor_retorno == 13
+
+    def test_carpeta_extra(self, tmp_path):
+        _guardar(LIBRERIA, tmp_path / "otra" / "matlib.tobj")
+        prog = _escribir(tmp_path / "prog" / "actual.spl", PROGRAMA_NOMBRADO)
+        _c, comp = _ejecutar_archivo(prog)
+        assert not comp.ok
+        compilador, comp = _ejecutar_archivo(prog, dirs_bibliotecas=[tmp_path / "otra"])
+        assert comp.ok, [str(e) for e in comp.errores]
+        assert compilador.ejecutar(comp).valor_retorno == 13
+
+    def test_la_carpeta_del_programa_gana(self, tmp_path):
+        # Dos 'matlib' distintas: la de la carpeta del .spl tiene prioridad sobre -L
+        _guardar(LIBRERIA, tmp_path / "matlib.tobj")
+        _guardar(LIBRERIA.replace("return a + b;", "return a - b;"), tmp_path / "otra" / "matlib.tobj")
+        prog = _escribir(tmp_path / "actual.spl", PROGRAMA_NOMBRADO)
+        compilador, comp = _ejecutar_archivo(prog, dirs_bibliotecas=[tmp_path / "otra"])
+        assert compilador.ejecutar(comp).valor_retorno == 13   # 9 + 4, no 9 - 4
+
+    def test_carpeta_de_bibliotecas_del_proyecto(self, tmp_path):
+        # Un texto sin archivo encuentra 'libreria' en la carpeta del proyecto
+        compilador = CompiladorSPL()
+        comp = compilador.compilar_texto(
+            'extern "libreria" int sumar(int a, int b);\nfunction int main() { return sumar(40, 2); }')
+        assert comp.ok, [str(e) for e in comp.errores]
+        assert compilador.ejecutar(comp).valor_retorno == 42
+
+    def test_biblioteca_no_encontrada(self, tmp_path):
+        prog = _escribir(tmp_path / "actual.spl", PROGRAMA_NOMBRADO)
+        _c, comp = _ejecutar_archivo(prog)
+        assert not comp.ok
+        (error,) = comp.errores
+        assert error.etapa == "enlazador" and error.linea == 2
+        assert "no se encontro la biblioteca 'matlib'" in error.mensaje
+        assert str(tmp_path) in error.mensaje
+
+    def test_la_biblioteca_no_exporta_la_funcion(self, tmp_path):
+        _guardar("function int sumar(int a, int b) { return a + b; }", tmp_path / "matlib.tobj")
+        prog = _escribir(tmp_path / "actual.spl", PROGRAMA_NOMBRADO)
+        _c, comp = _ejecutar_archivo(prog)
+        assert [(e.linea, "no exporta la funcion 'cuadrado'" in e.mensaje) for e in comp.errores] == [(3, True)]
+
+    def test_tobj_corrupto(self, tmp_path):
+        _escribir(tmp_path / "matlib.tobj", "esto no es un modulo objeto\n")
+        prog = _escribir(tmp_path / "actual.spl", PROGRAMA_NOMBRADO)
+        _c, comp = _ejecutar_archivo(prog)
+        assert not comp.ok and "no es un .tobj valido" in comp.errores[0].mensaje
+
+    def test_extern_sin_usar_tambien_se_busca(self, tmp_path):
+        # Nombrar la biblioteca es pedirla: si falta se avisa aunque no se llame
+        prog = _escribir(tmp_path / "a.spl", 'extern "nada" int f();\nfunction int main() { return 0; }')
+        _c, comp = _ejecutar_archivo(prog)
+        assert not comp.ok and "'nada'" in comp.errores[0].mensaje
+
+    def test_definida_en_el_archivo_no_busca_biblioteca(self, tmp_path):
+        prog = _escribir(tmp_path / "a.spl",
+                         'extern "nada" int f();\nfunction int f() { return 7; }\n'
+                         "function int main() { return f(); }")
+        compilador, comp = _ejecutar_archivo(prog)
+        assert comp.ok, [str(e) for e in comp.errores]
+        assert compilador.ejecutar(comp).valor_retorno == 7
+
+    def test_dos_bibliotecas_nombradas(self, tmp_path):
+        _guardar("function int sumar(int a, int b) { return a + b; }", tmp_path / "suma.tobj")
+        _guardar("function int cuadrado(int x) { return x * x; }", tmp_path / "pot.tobj")
+        prog = _escribir(tmp_path / "a.spl", PROGRAMA.replace(
+            "extern function int sumar", 'extern "suma" int sumar').replace(
+            "extern function int cuadrado", 'extern "pot" int cuadrado'))
+        compilador, comp = _ejecutar_archivo(prog)
+        assert comp.ok, [str(e) for e in comp.errores]
+        assert sorted(m.nombre for m in comp.bibliotecas) == ["pot", "suma"]
+        assert compilador.ejecutar(comp).valor_retorno == 13
+
+    def test_mezcla_con_extern_sin_nombre_y_enlace_manual(self, tmp_path):
+        _guardar("function int sumar(int a, int b) { return a + b; }", tmp_path / "suma.tobj")
+        manual = _biblioteca("function int cuadrado(int x) { return x * x; }", "pot")
+        prog = _escribir(tmp_path / "a.spl", PROGRAMA.replace(
+            "extern function int sumar", 'extern "suma" int sumar'))
+        compilador, comp = _ejecutar_archivo(prog, bibliotecas=[manual])
+        assert comp.ok, [str(e) for e in comp.errores]
+        assert compilador.ejecutar(comp).valor_retorno == 13
+
+    def test_no_se_enlaza_dos_veces_si_tambien_se_pasa_a_mano(self, tmp_path):
+        ruta = _guardar(LIBRERIA, tmp_path / "matlib.tobj")
+        prog = _escribir(tmp_path / "actual.spl", PROGRAMA_NOMBRADO)
+        for manual in (ruta, ModuloObjeto.desde_archivo(ruta)):
+            compilador, comp = _ejecutar_archivo(prog, bibliotecas=[manual])
+            assert comp.ok, [str(e) for e in comp.errores]
+            assert [m.nombre for m in comp.bibliotecas] == ["matlib"]
+            assert compilador.ejecutar(comp).valor_retorno == 13
+
+    def test_programas_sin_extern_nombrado_no_cambian(self):
+        comp_a = CompiladorSPL(bibliotecas=[_biblioteca(LIBRERIA)]).compilar_texto(PROGRAMA)
+        assert comp_a.ok and len(comp_a.bibliotecas) == 1
+
+
+class TestExternNombradoEnHerramientas:
+    def test_actual_spl_del_repositorio_sin_enlazar(self):
+        compilador = CompiladorSPL()
+        comp = compilador.compilar_archivo(DIR_EJEMPLO / "actual.spl")
+        assert comp.ok, [str(e) for e in comp.errores]
+        ej = compilador.ejecutar(comp)
+        assert ej.salida_mmio == "Hola desde libreria.tobj\n13"
+        assert _globales(ej) == {"resultado": 13, "id1": 1001, "id2": 1002}
+
+    def test_cabecera_del_tobj_trae_firmas_con_nombre(self):
+        cabecera = (DIR_EJEMPLO / "libreria.tobj").read_text(encoding="utf-8").split("[MODULO]")[0]
+        assert ';   extern "libreria" function int sumar(int a, int b);' in cabecera
+
+    def test_cli_sin_enlazar_y_con_carpeta_extra(self, tmp_path, capsys):
+        _guardar(LIBRERIA, tmp_path / "libs" / "matlib.tobj")
+        prog = _escribir(tmp_path / "prog" / "actual.spl", PROGRAMA_NOMBRADO)
+        assert cli_compilador([str(prog), "--ejecutar", "--sin-asm"]) == 1
+        assert "no se encontro la biblioteca 'matlib'" in capsys.readouterr().err
+        assert cli_compilador([str(prog), "-L", str(tmp_path / "libs"), "--ejecutar", "--sin-asm"]) == 0
+        assert "bibliotecas: matlib" in capsys.readouterr().out
+
+    def test_orquestador_con_carpeta_extra(self, tmp_path):
+        _guardar(LIBRERIA, tmp_path / "libs" / "matlib.tobj")
+        prog = _escribir(tmp_path / "prog" / "actual.spl", PROGRAMA_NOMBRADO)
+        res = OrquestadorSPL().compilar_y_ejecutar_spl(
+            str(prog), dirs_bibliotecas=[tmp_path / "libs"], paso_a_paso=False)
+        assert res.exito and res.ejecucion.valor_retorno == 13
+
+    def test_servicio_de_la_gui_busca_junto_al_archivo(self, tmp_path):
+        from enigma64.ui import servicio
+        _guardar(LIBRERIA, tmp_path / "matlib.tobj")
+        prog = _escribir(tmp_path / "actual.spl", PROGRAMA_NOMBRADO)
+        r = servicio.compilar(prog.read_text(encoding="utf-8"), ruta=prog)
+        assert r.compilacion.ok, r.errores
+        assert [m.nombre for m in r.compilacion.bibliotecas] == ["matlib"]

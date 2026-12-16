@@ -285,6 +285,8 @@ class DefinicionFuncion(NodoAST):
     :ivar con_function: True si se escribió la palabra opcional 'function'.
     :ivar es_externa: True si es 'extern': prototipo cuyo código está en otro
         módulo objeto (.tobj) que el enlazador une al programa.
+    :ivar biblioteca: nombre escrito en ``extern "libreria" ...``: el compilador
+        busca y enlaza solo 'libreria.tobj'. None si el extern no nombra biblioteca.
 
     La lista de parámetros '(void)' se normaliza a [] en el parser.
     """
@@ -295,6 +297,7 @@ class DefinicionFuncion(NodoAST):
     cuerpo: Optional["Bloque"] = None
     con_function: bool = False
     es_externa: bool = False
+    biblioteca: Optional[str] = None
 
     @property
     def es_prototipo(self) -> bool:

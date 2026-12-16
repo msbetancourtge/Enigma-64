@@ -272,6 +272,17 @@ class _ProduccionesDeclaraciones:
         funcion.linea, funcion.columna = pos["linea"], pos["columna"]
         p[0] = funcion
 
+    def p_declaracion_externa_extern_biblioteca(self, p):
+        """declaracion_externa : EXTERN STRING encabezado_funcion PUNTO_Y_COMA"""
+        # extern "libreria" int f(int x);  -> el compilador busca y enlaza libreria.tobj
+        funcion = p[3]
+        funcion.cuerpo = None
+        funcion.es_externa = True
+        funcion.biblioteca = p[2][1:-1]   # sin las comillas; el semántico valida el nombre
+        pos = _pos(p, 1)
+        funcion.linea, funcion.columna = pos["linea"], pos["columna"]
+        p[0] = funcion
+
     def p_declaracion_externa_error(self, p):
         """declaracion_externa : error PUNTO_Y_COMA"""
         # Recuperación en modo pánico: se descartan los tokens hasta el ';'

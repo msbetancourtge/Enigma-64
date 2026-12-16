@@ -69,6 +69,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Enlaza una biblioteca precompilada que define funciones 'extern' (se puede repetir)",
     )
     parser.add_argument(
+        "-L",
+        "--dir-bibliotecas",
+        action="append",
+        default=[],
+        metavar="CARPETA",
+        help=("Carpeta extra donde buscar las bibliotecas de 'extern \"nombre\"' (se puede repetir); "
+              "siempre se buscan tambien la carpeta del .spl y la de bibliotecas del proyecto"),
+    )
+    parser.add_argument(
         "--emitir-pre",
         action="store_true",
         help="Guarda explícitamente el archivo intermedio precompilado (<programa>.pre)",
@@ -251,6 +260,7 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
             politica_heap=args.politica_heap,
             tam_heap=args.tam_heap,
             bibliotecas=args.enlazar,
+            dirs_bibliotecas=args.dir_bibliotecas,
         )
     except ValueError as exc:
         err_salida.write(f"[COMPILADOR] {exc}\n")

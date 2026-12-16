@@ -11,13 +11,16 @@ Orquesta de principio a fin las fases del compilador:
 Bibliotecas precompiladas: con modo_biblioteca=True un archivo sin main se
 compila a un módulo objeto reubicable (.tobj) que exporta sus funciones; otro
 programa las declara con 'extern function ...;' y las recibe en `bibliotecas`,
-y el enlazador resuelve las llamadas contra ese módulo.
+y el enlazador resuelve las llamadas contra ese módulo. Con
+'extern "libreria" int f(int x);' el propio compilador busca libreria.tobj
+(carpeta del .spl, dirs_bibliotecas y la carpeta de bibliotecas del proyecto)
+y lo enlaza sin que haga falta pasarlo.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from enigma64 import (
@@ -29,6 +32,7 @@ from enigma64 import (
     RAMMemory,
 )
 from enigma64.cargador import _formatear_imagen_binaria_bits
+from spl.compilador.bibliotecas import buscar_biblioteca, carpetas_busqueda
 from spl.compilador.ast_nodos import ProgramaAST
 from spl.compilador.generador import (
     DIRECCION_BASE_CODIGO,
@@ -260,6 +264,7 @@ class CompiladorSPL:
         bibliotecas: Optional[Sequence[FuenteBiblioteca]] = None,
         modo_biblioteca: bool = False,
         nombre_biblioteca: Optional[str] = None,
+        dirs_bibliotecas: Optional[Sequence[Union[str, Path]]] = None,
     ) -> None:
         if modo_acceso not in MODOS_ACCESO:
             raise ValueError(f"modo de acceso '{modo_acceso}' invalido: use {' o '.join(MODOS_ACCESO)}")
@@ -278,6 +283,9 @@ class CompiladorSPL:
         # Compilar a biblioteca (.tobj): sin main ni punto de entrada, exporta sus funciones
         self.modo_biblioteca = modo_biblioteca
         self.nombre_biblioteca = nombre_biblioteca
+        # Carpetas extra donde buscar las bibliotecas de 'extern "nombre"' (además de la
+        # carpeta del .spl y de DIR_BIBLIOTECAS_DEFECTO)
+        self.dirs_bibliotecas: Tuple[Union[str, Path], ...] = tuple(dirs_bibliotecas or ())
         if modo_biblioteca:
             self.exigir_main = False
 
@@ -293,6 +301,72 @@ class CompiladorSPL:
                     raise ErrorEnlazador(f"biblioteca precompilada no encontrada: {ruta}")
                 modulos.append(ModuloObjeto.desde_archivo(ruta))
         return tuple(modulos)
+
+    def _resolver_bibliotecas_nombradas(
+        self,
+        sem: ResultadoSemantico,
+        ruta_fuente: Optional[str],
+        ya_cargadas: Sequence[ModuloObjeto],
+    ) -> Tuple[Tuple[ModuloObjeto, ...], List[ErrorCompilacion]]:
+        """
+        Busca y lee el .tobj de cada ``extern "nombre"`` y comprueba que exporte
+        las funciones que se le piden. Devuelve (módulos nuevos, errores).
+
+        Una biblioteca que ya llegó por `bibliotecas` (mismo nombre de módulo) no
+        se vuelve a cargar, para no enlazarla dos veces.
+        """
+        # nombre de biblioteca -> funciones extern que se le piden (en orden de línea)
+        pedidas: Dict[str, List[Any]] = {}
+        for firma in sem.tabla.funciones.values():
+            if firma.es_externa and not firma.definida and firma.biblioteca:
+                pedidas.setdefault(firma.biblioteca, []).append(firma)
+        if not pedidas:
+            return (), []
+
+        carpetas = carpetas_busqueda(ruta_fuente, self.dirs_bibliotecas)
+        por_nombre_modulo: Dict[str, ModuloObjeto] = {m.nombre: m for m in ya_cargadas}
+        nuevas: List[ModuloObjeto] = []
+        errores: List[ErrorCompilacion] = []
+        for nombre, firmas in sorted(pedidas.items(), key=lambda kv: min(f.linea for f in kv[1])):
+            firmas.sort(key=lambda f: (f.linea, f.columna))
+            primera = firmas[0]
+            ruta = buscar_biblioteca(nombre, carpetas)
+            modulo: Optional[ModuloObjeto] = None
+            if ruta is None:
+                # Puede haber llegado ya cargada (GUI/--enlazar) con ese nombre de módulo
+                modulo = por_nombre_modulo.get(PurePosixPath(nombre).name)
+                if modulo is None:
+                    donde = ", ".join(str(c) for c in carpetas)
+                    errores.append(ErrorCompilacion(
+                        etapa="enlazador", linea=primera.linea, columna=primera.columna,
+                        mensaje=(f"no se encontro la biblioteca '{nombre}' ({nombre}.tobj) que pide "
+                                 f"'extern \"{nombre}\"'; se busco en: {donde}. Compilela con "
+                                 f"--compilar-modulo o el boton 'Compilar a .tobj...'"),
+                    ))
+                    continue
+            else:
+                try:
+                    leido = ModuloObjeto.desde_archivo(ruta)
+                except (ErrorEnlazador, OSError, UnicodeDecodeError) as exc:
+                    errores.append(ErrorCompilacion(
+                        etapa="enlazador", linea=primera.linea, columna=primera.columna,
+                        mensaje=f"la biblioteca '{nombre}' ({ruta}) no es un .tobj valido: {exc}",
+                    ))
+                    continue
+                modulo = por_nombre_modulo.get(leido.nombre)
+                if modulo is None:
+                    modulo = leido
+                    por_nombre_modulo[leido.nombre] = leido
+                    nuevas.append(leido)
+            exportados = {s.nombre for s in modulo.exportaciones}
+            for firma in firmas:
+                if f"FN_{firma.nombre}" not in exportados:
+                    errores.append(ErrorCompilacion(
+                        etapa="enlazador", linea=firma.linea, columna=firma.columna,
+                        mensaje=(f"la biblioteca '{nombre}' ({ruta or modulo.nombre}) no exporta la "
+                                 f"funcion '{firma.nombre}'"),
+                    ))
+        return tuple(nuevas), errores
 
     @staticmethod
     def _errores_extern_sin_resolver(exc: SimboloNoDefinido, sem: ResultadoSemantico) -> List[ErrorCompilacion]:
@@ -439,6 +513,11 @@ class CompiladorSPL:
             res.errores.append(ErrorCompilacion(etapa="enlazador", linea=0, columna=0,
                                                 mensaje=f"{type(exc).__name__}: {exc}"))
             return res
+        nombradas, errores_bibl = self._resolver_bibliotecas_nombradas(sem, ruta_str, bibliotecas)
+        if errores_bibl:
+            res.errores.extend(errores_bibl)
+            return res
+        bibliotecas = bibliotecas + nombradas
         res.bibliotecas = bibliotecas
         # Si una biblioteca usa new/delete/gc(), el programa reserva e inicializa el montículo
         importados_libs = {s.nombre for m in bibliotecas for s in m.importaciones}
@@ -558,19 +637,21 @@ class CompiladorSPL:
         """Escribe el módulo de una compilación en modo biblioteca como .tobj."""
         if not comp.ok or comp.modulo_biblioteca is None:
             raise ErrorGeneracion("solo se guarda como .tobj una biblioteca compilada sin errores")
+        nombre_lib = Path(ruta_tobj).stem
         firmas = []
         if comp.resultado_semantico is not None:
             for fn in comp.resultado_semantico.tabla.funciones.values():
                 if fn.definida and not fn.es_intrinseca and not fn.es_anidada:
                     params = ", ".join(f"{t} {n or '_'}" for n, t in fn.parametros)
-                    firmas.append(f"  extern function {fn.retorno} {fn.nombre}({params});")
+                    firmas.append(f'  extern "{nombre_lib}" function {fn.retorno} {fn.nombre}({params});')
         encabezado = [
             f"{Path(ruta_tobj).name} - biblioteca SPL precompilada (modulo objeto reubicable de Enigma-64)",
             f"Generada desde {Path(comp.ruta_fuente).name if comp.ruta_fuente else '<texto>'} "
             f"con: python -m spl.compilador <fuente>.spl --compilar-modulo",
             "Para usarla, declare en el programa:",
             *firmas,
-            f"y enlace: python -m spl.compilador programa.spl --enlazar {Path(ruta_tobj).name} --ejecutar",
+            f"y el compilador busca {Path(ruta_tobj).name} solo (carpeta del programa, -L CARPETA o la de "
+            f"bibliotecas del proyecto); sin el nombre entre comillas, enlace con --enlazar {Path(ruta_tobj).name}",
         ]
         ruta = guardar_modulo_tobj(comp.modulo_biblioteca, ruta_tobj, encabezado)
         comp.ruta_tobj = ruta
