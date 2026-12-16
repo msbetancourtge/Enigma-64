@@ -3,8 +3,7 @@ Pruebas de la interfaz del SPL de Enigma-64.
 
 1. servicio.py (sin tkinter): lo que muestra cada pestana para los cinco
    programas del Taller 02, los errores por etapa y la direccion de carga.
-2. La ventana: cinco pestanas (y cuatro dentro de Compilador), llenas tras
-   compilar, con enlace en otra direccion y ejecucion paso a paso.
+2. La ventana: seis pestañas, ejecución con el mismo binario e historial de pila.
 """
 
 from __future__ import annotations
@@ -241,3 +240,119 @@ def test_programa_include_macros_externas_y_salida(ventana):
     assert any("constantes_demo.h" in inc for inc in r.incluidos)
     ventana.ejecutar()
     assert ventana.enlazador.terminal.obtener().strip() == "Resultado con #include: 34"
+
+
+@pytest.mark.parametrize("modo", ["enlaces", "display"])
+def test_quicksort_marcos_y_display_son_del_mismo_instante(modo):
+    ruta = servicio.ejemplos_rte()[0][1]
+    programa = compilar(ruta.read_text(encoding="utf-8"), 0x00340000, ruta, modo_acceso=modo)
+    ej = ejecutar(programa)
+    resumen = servicio.inspeccionar_rte(ej)
+    assert ej.valor_retorno == 119
+    assert 0xC0000000 <= resumen.sp_minimo < 0xF0000000
+    assert not resumen.marcos_pila and resumen.historial[-1].paso == len(ej.traza)
+    for foto in resumen.historial:
+        regs = ej.traza[foto.paso - 1].registros
+        assert (foto.sp, foto.bp) == (regs["SP"], regs["BP"])
+        marcos = list(foto.marcos())
+        assert foto.profundidad == len(marcos)
+        if marcos:
+            assert marcos[0].bp == foto.bp
+        assert all(m.enlace_control == sig.bp for m, sig in zip(marcos, marcos[1:]))
+    entrada = next(f for f in resumen.historial if f.cima and f.cima.funcion == "exchange"
+                   and (modo == "enlaces" or dict(f.display)[2] == f.bp))
+    exchange, partition, quicksort, sort, main = entrada.marcos()
+    assert [m.funcion for m in entrada.marcos()] == ["exchange", "partition", "quicksort", "sort", "main"]
+    assert exchange.enlace_control == partition.bp
+    assert exchange.locales == 8 and exchange.respaldo == 16
+    assert exchange.bp - entrada.sp == 24
+    if modo == "display":
+        assert dict(entrada.display) == {1: sort.bp, 2: exchange.bp, 3: partition.bp}
+        assert exchange.enlace_acceso == quicksort.bp
+        restaurada = next(f for f in resumen.historial if f.paso > entrada.paso)
+        assert dict(restaurada.display)[2] == quicksort.bp
+        assert resumen.display == [(1, 0), (2, 0), (3, 0)]
+    else:
+        assert not entrada.display and exchange.enlace_acceso == sort.bp
+
+
+@pytest.mark.parametrize("indice,politica,valor", [
+    (1, "first-fit", 410), (1, "best-fit", 410), (2, "first-fit", 42), (3, "first-fit", None),
+])
+def test_ambiente_ejecuta_programas_del_proyecto(indice, politica, valor):
+    ruta = servicio.ejemplos_rte()[indice][1]
+    programa = compilar(ruta.read_text(encoding="utf-8"), ruta=ruta, modo_acceso="display",
+                        politica_heap=politica)
+    ej = ejecutar(programa)
+    resumen = servicio.inspeccionar_rte(ej)
+    assert resumen.politica_heap == politica
+    assert resumen.tam_heap == 16384
+    # Sólo hay un nivel léxico. El montículo adyacente nunca debe leerse como DISPLAY.
+    assert all(len(f.display) == 1 for f in resumen.historial)
+    if valor is None:
+        assert "puntero nulo" in resumen.salida_mmio
+    else:
+        assert ej.valor_retorno == valor
+        assert resumen.invariantes_heap == []
+
+
+def test_ambiente_reutiliza_binario_y_navega_sin_repetir_la_cpu(ventana, monkeypatch):
+    v = ventana
+    rte = v.rte
+    assert tuple(v.fuente.ejemplo["values"]) == tuple(n for n, _ in EJEMPLOS + servicio.ejemplos_rte())
+    assert not hasattr(rte, "combo_escenario") and not hasattr(rte, "tam_heap")
+    v.elegir_ejemplo("esc1_quicksort_anidado.spl")
+    v.modo_acceso.set("display")
+    resultado = v.compilar()
+    binario = resultado.compilacion.binario_e64
+    monkeypatch.setattr(servicio, "compilar", lambda *a, **kw: pytest.fail("Se recompiló el programa"))
+    monkeypatch.setattr(servicio.CompiladorSPL, "compilar_texto", lambda *a, **kw: pytest.fail("Recompilación"))
+    v.ejecutar_ambiente()
+    assert v.resultado.compilacion.binario_e64 is binario
+    assert v.cuaderno.select() == str(rte)
+    assert "= 119" in v.enlazador.resumen_ejecucion.cget("text")
+    monkeypatch.setattr(servicio, "ejecutar", lambda *a: pytest.fail("La navegación ejecutó la CPU"))
+    maximo = rte.canvas_pila.foto
+    assert maximo.profundidad == max(f.profundidad for f in rte._historial)
+    assert dict(maximo.display)[maximo.cima.nivel] == maximo.bp
+    assert len({m.bp for m in maximo.marcos() if m.funcion == "quicksort"}) > 1
+    v.update()
+    arbol = rte.tabla_pila.arbol
+    arbol.selection_set(arbol.get_children()[1])
+    v.update()
+    assert rte.canvas_pila.seleccion == maximo.cima.enlace_control
+    rte.botones[0].invoke()
+    assert not rte.tabla_pila.filas()
+    rte.botones[2].invoke()
+    assert rte._indice == 1
+    rte.botones[1].invoke()
+    assert rte._indice == 0
+    rte.botones[3].invoke()
+    assert rte.canvas_pila.foto is maximo
+    rte.botones[4].invoke()
+    assert not rte.tabla_pila.filas()
+    assert all(f[2] == "—" for f in rte.tabla_display.filas())
+    v.reiniciar_cpu()
+    assert not rte._historial and rte.canvas_pila.foto is None
+    paso = v.ejecutar_paso()
+    assert rte.canvas_pila.foto.paso == paso.numero == 1
+
+
+def test_ambiente_exige_compilacion_vigente(ventana, monkeypatch):
+    avisos = []
+    monkeypatch.setattr("tkinter.messagebox.showinfo", lambda _, mensaje: avisos.append(mensaje))
+    monkeypatch.setattr(servicio, "ejecutar", lambda *_: pytest.fail("Se usó un binario obsoleto"))
+    ventana.ejecutar_ambiente()
+    assert ventana.compilar().ok
+    ventana.modo_acceso.set("display")
+    ventana.ejecutar_ambiente()
+    ventana.modo_acceso.set("enlaces")
+    ventana.politica_heap.set("best-fit")
+    ventana.ejecutar_ambiente()
+    ventana.politica_heap.set("first-fit")
+    ventana.fuente.editor.fijar("int main() { return 23; }")
+    ventana.ejecutar_ambiente()
+    ventana.fuente.editor.fijar("int main() { return 23 }")
+    assert not ventana.compilar().ok
+    ventana.ejecutar_ambiente()
+    assert len(avisos) == 5 and all("Ctrl+Enter" in mensaje for mensaje in avisos)

@@ -13,18 +13,19 @@ from tkinter import ttk
 from typing import Callable, Optional, Sequence, Tuple
 
 from .servicio import (
-    EJEMPLOS,
+    EJEMPLOS_FUENTE,
+    FotoPila,
+    MarcoPila,
     ResultadoCarga,
     ResultadoPipeline,
     ResumenRTE,
-    ejemplos_rte,
     filas_mapa,
     filas_reubicaciones,
     filas_simbolos,
 )
 from spl.compilador.generador import a_con_signo_64
 
-from .tema import COLORES_TEXTO, PALETA, mono
+from .tema import COLORES_TEXTO, PALETA, mono, sans
 
 #: Filas de traza que se muestran como maximo (la traza completa puede ser muy larga).
 MAX_FILAS_TRAZA = 30_000
@@ -145,7 +146,7 @@ class VistaFuente(ttk.Frame):
         ttk.Button(barra, text="Abrir .spl...", command=al_abrir).pack(side="left")
         ttk.Button(barra, text="Guardar como...", command=al_guardar).pack(side="left", padx=6)
         ttk.Label(barra, text="Ejemplo:", style="TenueNoche.TLabel").pack(side="left", padx=(12, 4))
-        self.ejemplo = ttk.Combobox(barra, values=[n for n, _ in EJEMPLOS], state="readonly", width=30)
+        self.ejemplo = ttk.Combobox(barra, values=[n for n, _ in EJEMPLOS_FUENTE], state="readonly", width=32)
         self.ejemplo.pack(side="left")
         self.ejemplo.bind("<<ComboboxSelected>>", lambda _e: al_elegir_ejemplo(self.ejemplo.get()))
         ttk.Button(barra, text="Compilar  (Ctrl+Enter)", style="Primario.TButton",
@@ -526,6 +527,151 @@ _COLORES_GC_CANVAS = {
 }
 
 
+class GraficoPila(tk.Canvas):
+    """Pila descendente y destinos reales de los enlaces, en un solo lienzo."""
+
+    def __init__(self, maestro, elegir_bp: Callable[[int], None]) -> None:
+        super().__init__(maestro, bg=PALETA["abismo"], highlightthickness=0, height=180, width=300)
+        self.foto: Optional[FotoPila] = None
+        self.seleccion: Optional[int] = None
+        self.elegir_bp = elegir_bp
+        self.compacta = tk.BooleanVar(master=self, value=False)
+        self.compacta.trace_add("write", lambda *_: self._dibujar())
+        self.bind("<Configure>", self._dibujar)
+        self.bind("<MouseWheel>", lambda e: self.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+        self.bind("<Button-1>", self._clic)
+
+    def _clic(self, _evento) -> None:
+        for tag in self.gettags("current"):
+            if tag.startswith("bp_"):
+                self.elegir_bp(int(tag[3:]))
+                break
+
+    def mostrar(self, foto: Optional[FotoPila], seleccion: Optional[int]) -> None:
+        self.foto, self.seleccion = foto, seleccion
+        self._dibujar()
+
+    def _texto(self, x, y, texto, color="texto", ancla="w", fuente=None, tag="") -> None:
+        self.create_text(x, y, text=texto, fill=PALETA[color], anchor=ancla,
+                         font=fuente or mono(9), tags=tag)
+
+    def _flecha(self, color, *puntos) -> None:
+        self.create_line(*puntos, fill=PALETA[color], width=2, arrow=tk.LAST,
+                         arrowshape=(8, 10, 4), joinstyle=tk.ROUND, tags=color)
+
+    def _detalle(self, m: MarcoPila, x: int, y: int, borde: int, alto: int) -> int:
+        """Desplazamientos del contrato SPL. Cada fila representa un campo o una región."""
+        filas = [
+            ("BP + 24", "Argumentos extra", f"{m.adicionales} B", "texto"),
+            ("BP + 16", "Display previo" if self.foto.display else "Enlace de acceso",
+             f"0x{m.enlace_acceso:08X}", "ok"),
+            ("BP + 8", "Retorno", f"0x{m.dir_retorno:08X}", "texto"),
+            ("BP + 0", "Enlace de control", f"0x{m.enlace_control:08X}", "cian"),
+            ("BP − 8" if m.locales + m.respaldo else "—", "Locales y respaldo", f"{m.locales} + {m.respaldo} B", "texto"),
+        ]
+        if m is self.foto.cima:
+            extra = m.bp - m.locales - m.respaldo - self.foto.sp
+            filas.append(("SP", "Temporales y llamadas", f"{extra} B", "ambar"))
+        for offset, campo, valor, color in filas:
+            centro = y + alto // 2
+            self.create_rectangle(x, y, borde, y + alto, fill=PALETA["noche"], outline=PALETA["borde"])
+            self._texto(x + 12, centro, offset, color)
+            self._texto(x + 100, centro, campo, color, fuente=sans(9))
+            self._texto(borde - 12, centro, valor, color, "e")
+            if m is self.foto.cima and offset in ("BP + 0", "SP"):
+                self._puntero(offset[:2], x, centro, color)
+            y += alto
+        return y
+
+    def _puntero(self, texto, x, y, color) -> None:
+        self._texto(10, y, texto, color, fuente=mono(10, True))
+        self._flecha(color, 36, y, x - 4, y)
+
+    def _dibujar(self, _evento=None) -> None:
+        self.delete("all")
+        ancho, alto = self.winfo_width(), self.winfo_height()
+        if ancho < 2:
+            return
+        if not self.foto or not self.foto.cima:
+            self.configure(scrollregion=(0, 0, ancho, alto))
+            mensaje = "Sin marcos activos en este paso." if self.foto else "Aquí aparecerán los marcos de cada llamada."
+            self._texto(ancho // 2, alto // 2, mensaje, "texto_tenue", "center", sans(11))
+            return
+
+        marcos = list(self.foto.marcos())
+        indices = {m.bp: i for i, m in enumerate(marcos)}
+        niveles = {bp: nivel for nivel, bp in self.foto.display if bp}
+        x, borde, derecha = 78, int(ancho * .52), int(ancho * .65)
+        fila = max(20, round(self.winfo_fpixels("13p")))
+        compacta = self.compacta.get()
+        cabecera = 28 if compacta else 42
+        detalle = 0 if compacta else 6 * fila
+        espacio = (alto - cabecera - detalle - 20) // len(marcos)
+        paso = max(fila + (5 if compacta else 10), min(51, espacio))
+        self._texto(x, cabecera // 2, "PILA DE CONTROL  ↓", "texto", fuente=sans(10, True))
+        self._texto(borde, cabecera // 2, "BP y control", "cian", "e", sans(9, True))
+        titulo = "DISPLAY  ·  Nivel y marco" if self.foto.display else "Acceso  ·  Display inactivo"
+        self._texto(derecha, cabecera // 2, titulo, "ok", fuente=sans(10, True))
+        y = cabecera
+        posiciones = {}
+        foco = 0
+        for m in reversed(marcos):
+            activo, elegido = m is self.foto.cima, m.bp == self.seleccion
+            tag = f"bp_{m.bp}"
+            centro = y + (paso - 6) // 2
+            posiciones[m.bp] = centro
+            color = "ambar" if activo else "cian" if elegido else "texto"
+            self.create_rectangle(x, y, borde, y + paso - 6,
+                                  fill=PALETA["seleccion" if elegido else "elevado"],
+                                  outline=PALETA[color if activo or elegido else "borde"], tags=tag)
+            self._texto(x + 12, centro, f"#{indices[m.bp]}", color, tag=tag)
+            nombre = m.funcion if len(m.funcion) <= 19 else m.funcion[:18] + "…"
+            self._texto(x + 64, centro, nombre, color, fuente=mono(10, True), tag=tag)
+            self._texto(borde - 12, centro, f"0x{m.bp:08X}", color, "e", tag=tag)
+            if activo and (compacta or not elegido):
+                self._puntero("BP", x, centro, "cian")
+                self._puntero("SP", x, y + paso + 6, "ambar")
+            if m.enlace_control in posiciones:
+                self._flecha("cian", x - 2, centro - 7, x - 16, centro - 7,
+                             x - 16, posiciones[m.enlace_control] + 6, x - 2, posiciones[m.enlace_control] + 6)
+            y += paso
+            if elegido:
+                foco = y - paso
+                if not compacta:
+                    y = self._detalle(m, x, y - 6, borde, fila) + 6
+
+        for m in marcos:
+            centro = posiciones[m.bp]
+            tag = f"bp_{m.bp}"
+            if self.foto.display:
+                if m.bp not in niveles:
+                    continue
+                etiqueta = f"D[{niveles[m.bp]}]"
+                self._flecha("ok", derecha - 3, centro, borde + 3, centro)
+            else:
+                if m.enlace_acceso not in posiciones:
+                    continue
+                destino = posiciones[m.enlace_acceso]
+                canal = borde + 16 + min(7, m.nivel) * 10
+                self._flecha("ok", borde + 3, centro + 5, canal, centro + 5,
+                             canal, destino - 5, borde + 3, destino - 5)
+                etiqueta = f"#{indices[m.bp]} →"
+            objetivo = m if self.foto.display else marcos[indices[m.enlace_acceso]]
+            radio = min(13, (paso - 4) // 2)
+            self.create_rectangle(derecha, centro - radio, ancho - 14, centro + radio,
+                                  fill=PALETA["elevado"], outline=PALETA["ok" if self.seleccion == m.bp else "borde"],
+                                  tags=tag)
+            self._texto(derecha + 9, centro, etiqueta, "ok", tag=tag)
+            nombre = objetivo.funcion
+            limite = max(6, (ancho - derecha - 207) // 9)
+            self._texto(derecha + 71, centro, nombre if len(nombre) <= limite else nombre[:limite-1]+"…",
+                        fuente=mono(9, True), tag=tag)
+            self._texto(ancho - 26, centro, f"0x{objetivo.bp:08X}", "ok", "e", tag=tag)
+        total = max(alto, y + (18 if compacta or self.foto.cima.bp != self.seleccion else 8))
+        self.configure(scrollregion=(0, 0, ancho, total), yscrollincrement=4)
+        self.yview_moveto(max(0, foco - max(0, alto - detalle - paso - 18)) / total)
+
+
 class VistaRTE(ttk.Frame):
     """Panel del Entorno de Ejecucion: pila con enlaces, monticulo tricolor y MMIO."""
 
@@ -534,83 +680,87 @@ class VistaRTE(ttk.Frame):
         maestro,
         modo_acceso: tk.StringVar,
         politica_heap: tk.StringVar,
-        tam_heap: tk.StringVar,
         al_ejecutar_rte: Callable[[], None],
-        al_elegir_escenario: Callable[[str], None],
     ) -> None:
         super().__init__(maestro, padding=10)
         self.modo_acceso = modo_acceso
         self.politica_heap = politica_heap
-        self.tam_heap = tam_heap
         self._ultimo_resumen: Optional[ResumenRTE] = None
+        self._compilado = None
+        self._historial: Tuple[FotoPila, ...] = ()
+        self._indice = self._maximo = 0
+        self._marcos = []
+        self._seleccion = None
 
         barra = ttk.Frame(self)
-        barra.pack(fill="x", pady=(0, 8))
-        ttk.Label(barra, text="Escenario RTE:").pack(side="left", padx=(0, 4))
-        self.escenario = tk.StringVar()
-        nombres_rte = [n for n, _ in ejemplos_rte()]
-        self.combo_escenario = ttk.Combobox(
-            barra, textvariable=self.escenario, values=nombres_rte, state="readonly", width=28
-        )
-        self.combo_escenario.pack(side="left", padx=(0, 12))
-        self.combo_escenario.bind(
-            "<<ComboboxSelected>>",
-            lambda _e: al_elegir_escenario(self.escenario.get()) if self.escenario.get() else None,
-        )
+        barra.pack(fill="x", pady=(0, 6))
+        for titulo, variable, opciones in (
+            ("Acceso", modo_acceso, ("enlaces", "display")),
+            ("Montículo", politica_heap, ("first-fit", "best-fit")),
+        ):
+            ttk.Label(barra, text=titulo).pack(side="left", padx=(0, 6))
+            ttk.Combobox(barra, textvariable=variable, values=opciones,
+                         state="readonly", width=10).pack(side="left", padx=(0, 16))
+            variable.trace_add("write", self._avisar_configuracion)
+        self.ejecutar = ttk.Button(barra, text="Ejecutar el ambiente", style="Primario.TButton",
+                                   command=al_ejecutar_rte)
+        self.ejecutar.pack(side="right")
+        self.programa = ttk.Label(barra, text="", style="TenueNoche.TLabel")
+        self.programa.pack(side="left", fill="x", expand=True)
 
-        ttk.Label(barra, text="Acceso:").pack(side="left", padx=(0, 4))
-        ttk.Combobox(
-            barra, textvariable=modo_acceso, values=("enlaces", "display"), state="readonly", width=9
-        ).pack(side="left", padx=(0, 10))
-
-        ttk.Label(barra, text="Monticulo:").pack(side="left", padx=(0, 4))
-        ttk.Combobox(
-            barra, textvariable=politica_heap, values=("first-fit", "best-fit"), state="readonly", width=9
-        ).pack(side="left", padx=(0, 10))
-
-        ttk.Label(barra, text="Tamano (B):").pack(side="left", padx=(0, 4))
-        ttk.Combobox(
-            barra, textvariable=tam_heap, values=("16384", "32768", "65536"), state="readonly", width=7
-        ).pack(side="left", padx=(0, 12))
-
-        ttk.Button(barra, text="Compilar y ejecutar RTE", style="Acento.TButton",
-                   command=al_ejecutar_rte).pack(side="right")
-
-        self.resumen = ttk.Label(
-            self,
-            text="Seleccione un escenario RTE o pulse 'Compilar y ejecutar RTE' para inspeccionar pila, monticulo y MMIO.",
-            style="Tenue.TLabel",
-        )
+        self.resumen = ttk.Label(self, style="TenueNoche.TLabel")
         self.resumen.pack(fill="x", pady=(0, 6))
-
         self.cuaderno = ttk.Notebook(self)
         self.cuaderno.pack(fill="both", expand=True)
 
-        # Subpestana 1: Pila de activaciones y DISPLAY
         tab_pila = ttk.Frame(self.cuaderno, padding=6)
-        self.resumen_pila = ttk.Label(tab_pila, text="Sin ejecucion.", style="Tenue.TLabel")
-        self.resumen_pila.pack(fill="x", pady=(0, 6))
-        panel_pila = ttk.PanedWindow(tab_pila, orient="horizontal")
-        panel_pila.pack(fill="both", expand=True)
-        self.tabla_pila = Tabla(
-            panel_pila,
-            (
-                ("#", 48, "e"),
-                ("BP", 115, "e"),
-                ("Enlace control [BP+0]", 155, "e"),
-                ("Dir. retorno [BP+8]", 145, "e"),
-                ("Enlace acceso [BP+16]", 160, "e"),
-            ),
-            alto=12,
-        )
-        self.tabla_display = Tabla(
-            panel_pila,
-            (("Nivel", 64, "e"), ("DISPLAY[nivel] (BP)", 160, "e")),
-            alto=12,
-        )
-        panel_pila.add(self.tabla_pila, weight=3)
-        panel_pila.add(self.tabla_display, weight=1)
         self.cuaderno.add(tab_pila, text="Pila y enlaces")
+        navegacion = ttk.Frame(tab_pila)
+        navegacion.pack(fill="x")
+        self.botones = []
+        for texto, accion in (
+            ("Inicio", lambda: self.ir_a(0)),
+            ("◀ Anterior", lambda: self.ir_a(self._indice - 1)),
+            ("Siguiente ▶", lambda: self.ir_a(self._indice + 1)),
+            ("Máxima profundidad", lambda: self.ir_a(self._maximo)),
+            ("Final", lambda: self.ir_a(len(self._historial) - 1)),
+        ):
+            boton = ttk.Button(navegacion, text=texto, command=accion, state="disabled", width=-1)
+            boton.pack(side="left", padx=(0, 5))
+            self.botones.append(boton)
+        self.evento = ttk.Label(navegacion, style="Dato.TLabel", anchor="e")
+        self.evento.pack(side="right", fill="x", expand=True)
+        indicadores = ttk.Frame(tab_pila)
+        indicadores.pack(fill="x", pady=4)
+        self.resumen_pila = ttk.Label(indicadores, style="TenueNoche.TLabel")
+        self.resumen_pila.pack(side="left")
+
+        tablas = ttk.Frame(tab_pila)
+        tablas.pack(fill="x", pady=(0, 6))
+        tablas.columnconfigure(0, weight=2, uniform="tablas")
+        tablas.columnconfigure(1, weight=1, uniform="tablas")
+        self.tabla_pila = Tabla(tablas, (
+            ("#", 40, "center"), ("Función", 90, "w"), ("BP", 90, "center"),
+            ("Control [BP+0]", 106, "center"), ("Retorno [BP+8]", 110, "center"),
+            ("Acceso [BP+16]", 136, "center"),
+        ), alto=4)
+        self.tabla_pila.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.tabla_display = Tabla(tablas, (
+            ("Nivel", 60, "center"), ("Función", 102, "w"), ("DISPLAY[nivel] (BP)", 142, "center"),
+        ), alto=4)
+        self.tabla_display.grid(row=0, column=1, sticky="ew")
+        self.tabla_pila.arbol.bind("<<TreeviewSelect>>", self._seleccionar_marco)
+        self.tabla_display.arbol.bind("<<TreeviewSelect>>", self._seleccionar_display)
+
+        dibujo = ttk.Frame(tab_pila)
+        dibujo.pack(fill="both", expand=True)
+        self.canvas_pila = GraficoPila(dibujo, self._elegir_bp)
+        ttk.Checkbutton(indicadores, text="Vista compacta",
+                        variable=self.canvas_pila.compacta).pack(side="right")
+        barra_y = ttk.Scrollbar(dibujo, orient="vertical", command=self.canvas_pila.yview)
+        self.canvas_pila.configure(yscrollcommand=barra_y.set)
+        barra_y.pack(side="right", fill="y")
+        self.canvas_pila.pack(fill="both", expand=True)
 
         # Subpestana 2: Monticulo y GC tricolor
         tab_heap = ttk.Frame(self.cuaderno, padding=6)
@@ -655,52 +805,112 @@ class VistaRTE(ttk.Frame):
         self.consola_mmio.pack(fill="both", expand=True)
         self.cuaderno.add(tab_mmio, text="Consola MMIO (0xFF001010)")
 
-    def refrescar_escenarios(self) -> None:
-        self.combo_escenario.configure(values=[n for n, _ in ejemplos_rte()])
+    def limpiar(self, mensaje: str) -> None:
+        self._ultimo_resumen = self._compilado = self._seleccion = None
+        self._historial = ()
+        self._marcos = []
+        self._indice = self._maximo = 0
+        self.programa.configure(text="")
+        self.resumen.configure(text=mensaje)
+        self.resumen_pila.configure(text="Sin ejecución.")
+        self.evento.configure(text="")
+        for boton in self.botones:
+            boton.state(["disabled"])
+        for tabla in (self.tabla_pila, self.tabla_display, self.tabla_heap):
+            tabla.fijar([])
+        self.canvas_pila.mostrar(None, None)
+        self.resumen_heap.configure(text="Montículo sin ejecución.")
+        self.consola_mmio.fijar("(sin ejecución)")
+        self._dibujar_heap()
+
+    def _avisar_configuracion(self, *_args) -> None:
+        if self._compilado is not None:
+            nombre, acceso, politica = self._compilado
+            pendiente = (acceso, politica) != (self.modo_acceso.get(), self.politica_heap.get())
+            self.programa.configure(text="Cambio pendiente · Recompile con Ctrl+Enter" if pendiente else nombre,
+                                    foreground=PALETA["ambar" if pendiente else "texto_tenue"])
 
     def mostrar_compilacion(self, resultado: ResultadoPipeline) -> None:
-        self._ultimo_resumen = None
         if not resultado.ok:
-            self.resumen.configure(text="Programa con errores de compilacion; corrija antes de ejecutar el RTE.")
-            self.tabla_pila.fijar([])
-            self.tabla_display.fijar([])
-            self.tabla_heap.fijar([])
-            self.consola_mmio.fijar("(sin ejecucion)")
-            self._dibujar_heap()
+            self.limpiar("Corrija los errores en Código fuente antes de ejecutar.")
             return
-        self.resumen.configure(text=(
-            f"Compilado con acceso='{resultado.modo_acceso}', "
-            f"politica='{resultado.politica_heap}', heap={resultado.tam_heap} B. "
-            f"Pulse 'Compilar y ejecutar RTE' o 'Ejecutar en CPU'."
-        ))
+        self.limpiar("Programa cargado. Pulse «Ejecutar el ambiente» o use F10 para avanzar una instrucción.")
+        self._compilado = (resultado.nombre, resultado.modo_acceso, resultado.politica_heap)
+        self._avisar_configuracion()
 
-    def mostrar_rte(self, resumen: ResumenRTE) -> None:
+    def _seleccionar_marco(self, _evento) -> None:
+        arbol = self.tabla_pila.arbol
+        if arbol.selection():
+            marco = self._marcos[arbol.index(arbol.selection()[0])]
+            if self._seleccion != marco.bp:
+                self._seleccion = marco.bp
+                self.canvas_pila.mostrar(self._historial[self._indice], marco.bp)
+
+    def _seleccionar_display(self, _evento) -> None:
+        arbol = self.tabla_display.arbol
+        if arbol.selection() and self._historial:
+            entradas = self._historial[self._indice].display
+            if entradas:
+                self._elegir_bp(entradas[arbol.index(arbol.selection()[0])][1])
+
+    def _elegir_bp(self, bp: int) -> None:
+        arbol = self.tabla_pila.arbol
+        for item, marco in zip(arbol.get_children(), self._marcos):
+            if marco.bp == bp:
+                arbol.selection_set(item)
+                arbol.see(item)
+                break
+
+    def ir_a(self, indice: int) -> None:
+        """Navega por eventos guardados sin volver a ejecutar la CPU."""
+        if not 0 <= indice < len(self._historial):
+            return
+        self._indice = indice
+        foto = self._historial[indice]
+        fin = len(self._historial) - 1
+        for boton, destino in zip(self.botones, (0, 0, fin, self._maximo, fin)):
+            boton.state(["disabled" if indice == destino else "!disabled"])
+        self.evento.configure(text=f"Instrucción {foto.paso} / {self._ultimo_resumen.instrucciones}  ·  {foto.evento}")
+        self.resumen_pila.configure(text=(
+            f"Evento {indice + 1} de {fin + 1}     ·     SP  0x{foto.sp:08X}     ·     BP  0x{foto.bp:08X}"
+            f"     ·     {foto.profundidad} marcos     ·     SP mínimo observado  0x{self._ultimo_resumen.sp_minimo:08X}"
+        ))
+        self._marcos = list(foto.marcos())
+        nombres = {m.bp: m.funcion for m in self._marcos}
+        self.tabla_pila.arbol.heading("c5", text="D previo [BP+16]" if foto.display else "Acceso [BP+16]")
+        self.tabla_pila.fijar([
+            (i, m.funcion, f"0x{m.bp:08X}", f"0x{m.enlace_control:08X}",
+             f"0x{m.dir_retorno:08X}", f"0x{m.enlace_acceso:08X}")
+            for i, m in enumerate(self._marcos)
+        ])
+        self.tabla_display.fijar([
+            (nivel, nombres.get(bp, "—"), f"0x{bp:08X}" if bp else "—")
+            for nivel, bp in foto.display
+        ] or [("—", "Inactivo", "Modo enlaces")])
+        self._seleccion = foto.cima.bp if foto.cima else None
+        if self._seleccion:
+            self._elegir_bp(self._seleccion)
+        self.canvas_pila.mostrar(foto, self._seleccion)
+
+    def mostrar_rte(self, resumen: ResumenRTE, *, paso_a_paso: bool = False) -> None:
         self._ultimo_resumen = resumen
         colores = resumen.conteo_colores
-        inv_txt = "OK" if not resumen.invariantes_heap else f"{len(resumen.invariantes_heap)} anomalias"
+        inv_txt = "OK" if not resumen.invariantes_heap else f"{len(resumen.invariantes_heap)} anomalías"
         self.resumen.configure(text=(
-            f"acceso={resumen.modo_acceso}  ·  politica={resumen.politica_heap}  ·  "
-            f"{resumen.instrucciones} instr / {resumen.ciclos} ciclos  ·  "
-            f"SP=0x{resumen.sp:08X} (min 0x{resumen.sp_minimo:08X})  ·  "
+            f"CPU · {resumen.instrucciones} instrucciones / {resumen.ciclos} ciclos     ·     "
+            f"Acceso {resumen.modo_acceso}     ·     Montículo {resumen.politica_heap}     ·     "
             f"GC[B:{colores['blanco']} G:{colores['gris']} N:{colores['negro']} L:{colores['libre']}]"
         ))
+        self._historial = resumen.historial
+        if self._historial:
+            # A igual profundidad, preferir el prólogo que ya publicó su BP en DISPLAY.
+            def prioridad(i):
+                foto = self._historial[i]
+                publicado = foto.cima is not None and (foto.cima.nivel, foto.bp) in foto.display
+                return foto.profundidad, publicado
 
-        self.resumen_pila.configure(text=(
-            f"SP final = 0x{resumen.sp:08X}  ·  BP final = 0x{resumen.bp:08X}  ·  "
-            f"SP minimo observado = 0x{resumen.sp_minimo:08X}  ·  "
-            f"Marcos inspeccionados: {len(resumen.marcos_pila)}"
-        ))
-        self.tabla_pila.fijar([
-            (
-                m.indice,
-                f"0x{m.bp:08X}",
-                f"0x{m.enlace_control:08X}",
-                f"0x{m.dir_retorno:08X}",
-                f"0x{m.enlace_acceso:08X}",
-            )
-            for m in resumen.marcos_pila
-        ])
-        self.tabla_display.fijar([(nivel, f"0x{bp:08X}") for nivel, bp in resumen.display])
+            self._maximo = max(range(len(self._historial)), key=prioridad)
+            self.ir_a(len(self._historial) - 1 if paso_a_paso else self._maximo)
 
         if resumen.heap_activo:
             est = resumen.estado_heap

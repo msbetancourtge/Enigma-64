@@ -9,6 +9,7 @@ pestana de la ventana:
     3. Compilador           a. tokens  b. arbol sintactico  c. semantico  d. .asm
     4. Ensamblador          el codigo reubicable de cada modulo, linea por linea
     5. Enlazador-Cargador   la imagen absoluta, el mapa, la carga en RAM y la ejecucion
+    6. Entorno de Ejecucion la misma ejecucion, con historial de pila y DISPLAY
 
 Todo el codigo binario se entrega como texto (0 y 1): no se escribe ni se lee
 ningun archivo binario.
@@ -23,6 +24,7 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 import spl.compilador.lexer as modulo_lexer
 from enigma64 import CPU, BancoRegistros, CargadorEnigma, Perifericos, RAMMemory
+from enigma64.cargador import STACK_START, STACK_END
 from enigma64.ensamblador import listar_instrucciones
 from enigma64.runtime import (
     SIMBOLO_ESTADO_HEAP,
@@ -40,6 +42,7 @@ from spl.compilador.compilador import (
 )
 from spl.compilador.generador import (
     DIRECCION_BASE_CODIGO,
+    ErrorGeneracion,
     REGISTROS_TRAZA,
     SIMBOLO_DISPLAY,
     interpretar_valor,
@@ -66,6 +69,9 @@ def ejemplos_rte() -> Tuple[Tuple[str, Path], ...]:
     if not DIR_EJEMPLOS_RTE.is_dir():
         return ()
     return tuple((ruta.name, ruta) for ruta in sorted(DIR_EJEMPLOS_RTE.glob("*.spl")))
+
+
+EJEMPLOS_FUENTE = EJEMPLOS + ejemplos_rte()
 
 #: Etapas en el orden de la cadena, con el nombre que ve el usuario.
 ETAPAS: Tuple[Tuple[str, str], ...] = (
@@ -517,16 +523,19 @@ def cargar(resultado: ResultadoPipeline) -> ResultadoCarga:
 
 
 def ejecutar(resultado: ResultadoPipeline, max_instrucciones: int = 2_000_000) -> ResultadoEjecucion:
-    """Carga la imagen y la ejecuta hasta HLT guardando la traza paso a paso."""
-    compilador = CompiladorSPL(
-        direccion_base=resultado.direccion_base,
-        modo_acceso=resultado.modo_acceso,
-        politica_heap=resultado.politica_heap,
-        tam_heap=resultado.tam_heap,
+    """Ejecuta el binario ya enlazado por la misma vía que F10."""
+    sesion = iniciar_sesion(resultado)
+    volcado = sesion.cargador.formatear_binario_bits(
+        tamano_codigo=sesion._fin_usuario - resultado.direccion_base,
+        tamano_datos=0, leer_desde_ram=True,
     )
-    return compilador.ejecutar(
-        resultado.compilacion, paso_a_paso=True, max_instrucciones=max_instrucciones
-    )
+    while not sesion.detenido:
+        if sesion.instrucciones_ejecutadas >= max_instrucciones:
+            raise ErrorGeneracion(f"la CPU no alcanzo HLT tras {max_instrucciones} instrucciones")
+        sesion.paso()
+    estado = sesion.estado_actual()
+    estado.volcado_binario_ram = volcado
+    return estado
 
 
 class SesionCPU:
@@ -548,6 +557,13 @@ class SesionCPU:
             configurar_cpu=True,
         )
         self._fin_usuario = CompiladorSPL._limite_codigo_usuario(self.compilacion)
+        self.pila = HistorialPila(self.compilacion)
+        # El mapa y el ensamblador son constantes durante toda la sesión.
+        lineas = self.compilacion.asm_completo.splitlines()
+        self._instrucciones = {
+            pc: lineas[i - 1].split(";", 1)[0].strip()
+            for pc, i in self.compilacion.mapa_pc.items() if 1 <= i <= len(lineas)
+        }
         self.traza: List[PasoEjecucionCPU] = []
         self.instrucciones_ejecutadas: int = 0
 
@@ -576,13 +592,14 @@ class SesionCPU:
         registro_paso = PasoEjecucionCPU(
             numero=self.instrucciones_ejecutadas,
             pc=pc_actual,
-            instruccion=self.compilacion.instruccion_en(pc_actual),
+            instruccion=self._instrucciones.get(pc_actual, "?"),
             en_fpu=pc_actual >= self._fin_usuario,
             registros=regs_vals,
             banderas=dict(snap.get("banderas", {})),
             detenido=self.cpu.detenido,
         )
         self.traza.append(registro_paso)
+        self.pila.observar(registro_paso, self.ram)
         return registro_paso
 
     def estado_actual(self) -> ResultadoEjecucion:
@@ -607,7 +624,9 @@ class SesionCPU:
                 val_interp = None if dato is None else interpretar_valor(str(g.tipo), dato)
                 globales_ram.append((g.nombre, str(g.tipo), dir_abs, val_interp))
 
-        return ResultadoEjecucion(
+        return EjecucionUI(
+            historial=self.pila.hasta_ahora(),
+            politica_heap=self.resultado.politica_heap,
             compilacion=self.compilacion,
             valor_retorno=valor_ret,
             r5_bits=r5_bits,
@@ -635,15 +654,45 @@ def iniciar_sesion(resultado: ResultadoPipeline) -> SesionCPU:
 # Inspeccion del Entorno de Ejecucion (RTE): Pila, Monticulo, GC y MMIO
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(frozen=True)
 class MarcoPila:
     """Un registro de activacion leido desde la RAM de Enigma-64."""
 
-    indice: int
     bp: int
     enlace_control: int
     dir_retorno: int
     enlace_acceso: int
+    funcion: str = "Marco"
+    nivel: int = 0
+    locales: int = 0
+    respaldo: int = 0
+    adicionales: int = 0
+    anterior: Optional[MarcoPila] = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class FotoPila:
+    """Sólo los marcos vivos en el paso indicado. Las fotos comparten sus antecesores."""
+
+    paso: int
+    evento: str
+    sp: int
+    bp: int
+    cima: Optional[MarcoPila]
+    profundidad: int
+    display: Tuple[Tuple[int, int], ...]
+
+    def marcos(self) -> Iterator[MarcoPila]:
+        marco = self.cima
+        while marco is not None:
+            yield marco
+            marco = marco.anterior
+
+
+@dataclass
+class EjecucionUI(ResultadoEjecucion):
+    historial: Tuple[FotoPila, ...] = ()
+    politica_heap: str = "first-fit"
 
 
 @dataclass
@@ -665,6 +714,7 @@ class ResumenRTE:
     salida_mmio: str
     instrucciones: int
     ciclos: int
+    historial: Tuple[FotoPila, ...] = ()
 
     @property
     def conteo_colores(self) -> Dict[str, int]:
@@ -687,31 +737,94 @@ def _leer_palabra_segura(ram: RAMMemory, direccion: int) -> Optional[int]:
         return None
 
 
-def _recorrer_pila(ram: RAMMemory, bp_inicial: int, limite: int = 32) -> List[MarcoPila]:
-    """Recorre la cadena de enlaces de control [BP+0] desde bp_inicial."""
-    marcos: List[MarcoPila] = []
-    visitados = set()
-    bp = bp_inicial
-    while bp and bp not in visitados and len(marcos) < limite:
-        visitados.add(bp)
-        enlace_ctrl = _leer_palabra_segura(ram, bp)
-        dir_ret = _leer_palabra_segura(ram, bp + 8)
-        enlace_acc = _leer_palabra_segura(ram, bp + 16)
-        if enlace_ctrl is None or dir_ret is None or enlace_acc is None:
-            break
-        if enlace_ctrl == 0 and dir_ret == 0 and enlace_acc == 0:
-            break
-        marcos.append(MarcoPila(
-            indice=len(marcos),
-            bp=bp,
-            enlace_control=enlace_ctrl,
-            dir_retorno=dir_ret,
-            enlace_acceso=enlace_acc,
-        ))
-        if enlace_ctrl <= bp or enlace_ctrl >= 0xF0000000:
-            break
-        bp = enlace_ctrl
-    return marcos
+def _direcciones_display(comp: ResultadoCompilacion) -> Tuple[int, ...]:
+    # Mismo límite que .bss DISPLAY del generador. El índice 0 está reservado.
+    if not comp.enlace or SIMBOLO_DISPLAY not in comp.enlace.simbolos or not comp.resultado_semantico:
+        return ()
+    firmas = comp.resultado_semantico.tabla.todas_las_funciones()
+    niveles = max((f.profundidad for f in firmas), default=1)
+    base = comp.enlace.simbolos[SIMBOLO_DISPLAY]
+    return tuple(base + 8 * nivel for nivel in range(1, niveles + 1))
+
+
+def _leer_display(direcciones: Tuple[int, ...], ram: RAMMemory) -> Tuple[Tuple[int, int], ...]:
+    return tuple((nivel, _leer_palabra_segura(ram, direccion) or 0)
+                 for nivel, direccion in enumerate(direcciones, start=1))
+
+
+def _leer_marco(ram: RAMMemory, bp: int, **datos) -> Optional[MarcoPila]:
+    if not STACK_START <= bp <= STACK_END - 24 or bp % 8:
+        return None
+    control, retorno, acceso = (_leer_palabra_segura(ram, bp + k) for k in (0, 8, 16))
+    if None in (control, retorno, acceso) or not bp < control <= STACK_END:
+        return None
+    return MarcoPila(bp, control, retorno, acceso, **datos)
+
+
+class HistorialPila:
+    """Observa ENTER, LEAVE y escrituras del DISPLAY mientras la RAM sigue vigente."""
+
+    def __init__(self, comp: ResultadoCompilacion) -> None:
+        firmas = {f"FN_{f.etiqueta}": f for f in comp.resultado_semantico.tabla.todas_las_funciones()}
+        # Las etiquetas FN_ son locales al módulo, no aparecen en la tabla global del enlace.
+        self.funciones = {
+            comp.direccion_base + s.valor: firmas[s.nombre]
+            for s in comp.ensamblado.modulos[0].simbolos if s.nombre in firmas
+        }
+        self.cima: Optional[MarcoPila] = None
+        self.profundidad = 0
+        self.direcciones = _direcciones_display(comp)
+        self.display = tuple((nivel, 0) for nivel in range(1, len(self.direcciones) + 1))
+        self.fotos: List[FotoPila] = []
+        self.ultimo: Optional[PasoEjecucionCPU] = None
+
+    def _foto(self, paso: PasoEjecucionCPU, evento: str) -> FotoPila:
+        return FotoPila(paso.numero, evento, paso.registros["SP"], paso.registros["BP"],
+                        self.cima, self.profundidad, self.display)
+
+    def observar(self, paso: PasoEjecucionCPU, ram: RAMMemory) -> None:
+        self.ultimo = paso
+        ins = paso.instruccion
+        bp, sp = paso.registros["BP"], paso.registros["SP"]
+        evento = ""
+        if paso.detenido:
+            evento = "Fin · HLT"
+        elif paso.en_fpu:
+            return
+        elif not self.fotos and bp == sp == STACK_END:
+            evento = "Pila inicializada"
+        elif paso.pc in self.funciones and ins.startswith("ENTER "):
+            f = self.funciones[paso.pc]
+            marco = _leer_marco(
+                ram, bp, funcion=f.nombre, nivel=f.profundidad, locales=f.tam_locales,
+                respaldo=bp - sp - f.tam_locales, adicionales=max(0, f.aridad - 4) * 8,
+                anterior=self.cima,
+            )
+            if marco is not None:
+                self.cima = marco
+                self.profundidad += 1
+                evento = f"ENTER · {marco.funcion}"
+        elif ins == "LEAVE" and self.cima:
+            evento = f"LEAVE · {self.cima.funcion}"
+            self.cima = self.cima.anterior
+            self.profundidad -= 1
+        elif self.display and ins.startswith("STORE "):
+            actual = _leer_display(self.direcciones, ram)
+            if actual != self.display:
+                nivel = next(n for (n, a), (_, b) in zip(actual, self.display) if a != b)
+                self.display = actual
+                evento = f"DISPLAY[{nivel}] " + ("actualizado" if actual[nivel - 1][1] == bp else "restaurado")
+        elif ins.startswith("CALL FN_") or ins == "RET":
+            evento = ins
+        if evento:
+            self.fotos.append(self._foto(paso, evento))
+
+    def hasta_ahora(self) -> Tuple[FotoPila, ...]:
+        # F10 permite detenerse también entre dos eventos sin alterar el historial.
+        fotos = tuple(self.fotos)
+        if self.ultimo and (not fotos or fotos[-1].paso != self.ultimo.numero):
+            return fotos + (self._foto(self.ultimo, self.ultimo.instruccion),)
+        return fotos
 
 
 def inspeccionar_rte(
@@ -727,30 +840,22 @@ def inspeccionar_rte(
 
     sp = int(ejecucion.registros_finales.get("R6", 0))
     bp = int(ejecucion.registros_finales.get("R7", 0))
-    sp_min = sp
-    bp_profundo = bp
-    for paso in ejecucion.traza:
-        sp_p = paso.registros.get("SP", sp)
-        bp_p = paso.registros.get("BP", bp)
-        if 0 < sp_p < sp_min:
-            sp_min = sp_p
-        if 0 < bp_p < 0xF0000000 and (bp_profundo == 0 or bp_profundo >= 0xF0000000 or bp_p < bp_profundo):
-            bp_profundo = bp_p
-
-    # Si el programa termino limpiamente (BP regreso a 0xF0000000), inspeccionar
-    # los marcos aun visibles en RAM desde el BP mas profundo alcanzado.
-    marcos = _recorrer_pila(ejecucion.ram, bp)
-    if not marcos and bp_profundo and bp_profundo != bp:
-        marcos = _recorrer_pila(ejecucion.ram, bp_profundo)
-
-    # Tabla DISPLAY (cuando el programa se compilo con modo_acceso='display')
-    display: List[Tuple[int, int]] = []
-    if SIMBOLO_DISPLAY in simbolos:
-        dir_disp = simbolos[SIMBOLO_DISPLAY]
-        for nivel in range(8):
-            val = _leer_palabra_segura(ejecucion.ram, dir_disp + 8 * nivel)
-            if val is not None and val != 0:
-                display.append((nivel, val))
+    # Las primeras instrucciones construyen SP por fragmentos (1, 65536, ...).
+    sp_min = min((p.registros["SP"] for p in ejecucion.traza
+                  if STACK_START <= p.registros["SP"] <= STACK_END), default=STACK_END)
+    historial = ejecucion.historial if isinstance(ejecucion, EjecucionUI) else ()
+    if historial:
+        actual = historial[-1]
+        marcos = list(actual.marcos())
+        display = list(actual.display)
+    else:
+        # Resultados procedentes de la CLI sólo disponen de la RAM final.
+        marcos = []
+        cursor = bp
+        while (marco := _leer_marco(ejecucion.ram, cursor)) is not None:
+            marcos.append(marco)
+            cursor = marco.enlace_control
+        display = list(_leer_display(_direcciones_display(comp), ejecucion.ram))
 
     # Estado del monticulo y bloques con color tricolor del GC
     heap_activo = False
@@ -770,7 +875,7 @@ def inspeccionar_rte(
     politica_est = (
         "best-fit" if estado_heap.get("politica") == 1 else "first-fit"
     ) if heap_activo else "first-fit"
-    politica = politica_heap or politica_est
+    politica = politica_heap or (ejecucion.politica_heap if isinstance(ejecucion, EjecucionUI) else politica_est)
     tam = tam_heap if tam_heap is not None else (
         (estado_heap["fin"] - estado_heap["base"]) if heap_activo else TAMANO_HEAP_DEFECTO
     )
@@ -791,12 +896,15 @@ def inspeccionar_rte(
         salida_mmio=ejecucion.salida_mmio,
         instrucciones=ejecucion.instrucciones_ejecutadas,
         ciclos=ejecucion.ciclos,
+        historial=historial,
     )
 
 
 __all__ = [
     "DIR_EJEMPLOS_RTE",
     "EJEMPLOS",
+    "EJEMPLOS_FUENTE",
+    "FotoPila",
     "ETAPAS",
     "PATRONES",
     "ErrorEtapa",

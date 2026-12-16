@@ -298,8 +298,10 @@ class TestIntegracionCLIyGUIRTE:
             pytest.skip(f"Tk no disponible: {exc}")
         try:
             v.withdraw()
-            v.elegir_escenario_rte("esc3_basura_ciclos_gc.spl")
-            v.compilar_y_ejecutar_rte()
+            v.elegir_ejemplo("esc3_basura_ciclos_gc.spl")
+            assert v.compilar().ok
+            v.rte.ejecutar.invoke()
+            assert v.cuaderno.select() == str(v.rte)
             assert len(v.rte.tabla_heap.filas()) >= 1
             assert "GC[" in v.rte.resumen.cget("text")
         finally:

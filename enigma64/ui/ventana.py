@@ -8,6 +8,7 @@ Una pestana por etapa de la cadena, en el orden en que la recorre un programa:
     3. Compilador           a. lexico  b. sintactico  c. semantico  d. ensamblador generado
     4. Ensamblador          codigo binario reubicable, mapeado al .asm
     5. Enlazador-Cargador   codigo binario absoluto, su lugar en memoria y la ejecucion
+    6. Entorno de Ejecucion   inspeccion de pila, DISPLAY, monticulo y MMIO
 
 La ventana solo coordina: compila con servicio.py y entrega el resultado a cada
 vista. El codigo binario se muestra en texto; no se escribe ningun archivo binario.
@@ -61,7 +62,8 @@ class VentanaEnigma(tk.Tk):
         self.direccion = tk.StringVar(value=f"0x{servicio.DIRECCION_BASE_CODIGO:08X}")
         self.modo_acceso = tk.StringVar(value="enlaces")
         self.politica_heap = tk.StringVar(value="first-fit")
-        self.tam_heap = tk.StringVar(value="16384")
+        self._carga_valida = False
+        self._ruta_compilada: Optional[Path] = None
 
         self._construir_cabecera()
         self.cuaderno = ttk.Notebook(self)
@@ -82,9 +84,7 @@ class VentanaEnigma(tk.Tk):
             self.cuaderno,
             self.modo_acceso,
             self.politica_heap,
-            self.tam_heap,
-            self.compilar_y_ejecutar_rte,
-            self.elegir_escenario_rte,
+            self.ejecutar_ambiente,
         )
         for atributo, texto in PESTANAS:
             self.cuaderno.add(getattr(self, atributo), text=texto)
@@ -130,16 +130,9 @@ class VentanaEnigma(tk.Tk):
     # -- acciones -----------------------------------------------------------
 
     def elegir_ejemplo(self, nombre: str) -> None:
-        ruta = dict(servicio.EJEMPLOS)[nombre]
+        ruta = dict(servicio.EJEMPLOS_FUENTE)[nombre]
         self._cargar_archivo(ruta)
         self.fuente.ejemplo.set(nombre)
-
-    def elegir_escenario_rte(self, nombre: str) -> None:
-        escenarios = dict(servicio.ejemplos_rte())
-        if nombre in escenarios:
-            self._cargar_archivo(escenarios[nombre])
-            self.fuente.ejemplo.set("")
-            self.rte.escenario.set(nombre)
 
     def abrir(self) -> None:
         ruta = filedialog.askopenfilename(
@@ -161,6 +154,10 @@ class VentanaEnigma(tk.Tk):
         self.ruta = ruta
         self.fuente.editor.fijar(ruta.read_text(encoding="utf-8", errors="replace"))
         self.fuente.archivo.configure(text=ruta.name)
+        self.sesion_cpu = None
+        self.resultado = None
+        self._carga_valida = False
+        self.rte.limpiar("Compile el programa de Código fuente (Ctrl+Enter).")
         self._estado(f"Abierto {ruta.name}. Pulse Compilar.")
 
     def _direccion_de_carga(self) -> Optional[int]:
@@ -171,15 +168,14 @@ class VentanaEnigma(tk.Tk):
             return None
 
     def compilar(self) -> Optional[servicio.ResultadoPipeline]:
+        self._carga_valida = False
+        self.sesion_cpu = None
+        self.rte.limpiar("Pendiente de compilación y carga.")
         base = self._direccion_de_carga()
         if base is None:
             return None
         self.config(cursor="watch")
         self.update_idletasks()
-        try:
-            tam_h = int(self.tam_heap.get().strip(), 0)
-        except ValueError:
-            tam_h = 16384
         try:
             resultado = servicio.compilar(
                 self.fuente.editor.obtener(),
@@ -187,7 +183,7 @@ class VentanaEnigma(tk.Tk):
                 self.ruta,
                 modo_acceso=self.modo_acceso.get() or "enlaces",
                 politica_heap=self.politica_heap.get() or "first-fit",
-                tam_heap=tam_h,
+                tam_heap=servicio.TAMANO_HEAP_DEFECTO,
             )
             carga = None
             if resultado.ok:
@@ -198,7 +194,8 @@ class VentanaEnigma(tk.Tk):
         finally:
             self.config(cursor="")
         self.resultado = resultado
-        self.sesion_cpu = None
+        self._ruta_compilada = self.ruta
+        self._carga_valida = bool(carga and carga.verificada)
         self.fuente.mostrar(resultado)
         self.preprocesador.mostrar(resultado)
         self.compilador.mostrar(resultado)
@@ -206,8 +203,11 @@ class VentanaEnigma(tk.Tk):
         self.enlazador.mostrar(resultado, carga)
         self.rte.mostrar_compilacion(resultado)
         self._mostrar_etapas(resultado)
-        if resultado.ok:
+        if self._carga_valida:
             self._estado(f"Compilado y enlazado en 0x{base:08X}.")
+        elif resultado.ok:
+            self.rte.limpiar("La carga en RAM no se pudo verificar. Revise el enlazador-cargador.")
+            self._estado("Error de carga en RAM.")
         else:
             self._estado(f"Error en la etapa {resultado.etapa_fallida}: vea la pestana Codigo fuente.")
         return resultado
@@ -216,9 +216,28 @@ class VentanaEnigma(tk.Tk):
         if self.compilar() is not None:
             self.cuaderno.select(self.enlazador)
 
-    def ejecutar(self) -> None:
-        if self.resultado is None or not self.resultado.ok:
-            messagebox.showinfo("Ejecutar", "Compile primero un programa sin errores.")
+    def _puede_ejecutar(self) -> bool:
+        r = self.resultado
+        if not self._carga_valida or r is None or not r.ok:
+            motivo = "No hay un programa compilado y cargado correctamente."
+        elif (r.modo_acceso, r.politica_heap) != (self.modo_acceso.get(), self.politica_heap.get()):
+            motivo = "Cambió la configuración de Acceso o Montículo."
+        elif r.fuente != self.fuente.editor.obtener() or self.ruta != self._ruta_compilada:
+            motivo = "Cambió el código fuente o su ubicación."
+        elif self._direccion_de_carga() != r.direccion_base:
+            motivo = "Cambió la dirección de carga."
+        else:
+            return True
+        aviso = motivo + " Compile primero con Ctrl+Enter."
+        self._estado(aviso)
+        messagebox.showinfo("Ejecutar", aviso)
+        return False
+
+    def ejecutar_ambiente(self) -> None:
+        self.ejecutar(ver_ambiente=True)
+
+    def ejecutar(self, *, ver_ambiente: bool = False) -> None:
+        if not self._puede_ejecutar():
             return
         self.config(cursor="watch")
         self._estado("Ejecutando en la CPU de Enigma-64...")
@@ -233,13 +252,12 @@ class VentanaEnigma(tk.Tk):
         self.sesion_cpu = None
         self.enlazador.mostrar_ejecucion(ejecucion)
         self.rte.mostrar_rte(servicio.inspeccionar_rte(ejecucion))
-        self.cuaderno.select(self.enlazador)
+        self.cuaderno.select(self.rte if ver_ambiente else self.enlazador)
         self._estado(f"Ejecucion terminada: R5 = {ejecucion.valor_retorno}.")
 
     def ejecutar_paso(self) -> Optional[servicio.PasoEjecucionCPU]:
         """Ejecuta exactamente una instruccion en la CPU Enigma-64."""
-        if self.resultado is None or not self.resultado.ok:
-            messagebox.showinfo("Paso a paso", "Compile primero un programa sin errores.")
+        if not self._puede_ejecutar():
             return None
         if self.sesion_cpu is None:
             self.sesion_cpu = servicio.iniciar_sesion(self.resultado)
@@ -252,7 +270,7 @@ class VentanaEnigma(tk.Tk):
         pestana_actual = self.enlazador.cuaderno.index("current")
         seleccionar = pestana_actual not in (4, 5)
         self.enlazador.mostrar_ejecucion(estado, seleccionar_pestana=seleccionar)
-        self.rte.mostrar_rte(servicio.inspeccionar_rte(estado))
+        self.rte.mostrar_rte(servicio.inspeccionar_rte(estado), paso_a_paso=True)
         if paso is not None:
             if estado.detenido:
                 self._estado(f"Paso {paso.numero}: {paso.instruccion}  ·  CPU detenida en HLT (R5 = {estado.valor_retorno}).")
@@ -264,28 +282,9 @@ class VentanaEnigma(tk.Tk):
         """Reinicia la sesion paso a paso de la CPU al inicio del programa."""
         self.sesion_cpu = None
         self.enlazador.limpiar_ejecucion()
-        if self.resultado is not None and self.resultado.ok:
+        if self._carga_valida and self.resultado is not None:
             self.rte.mostrar_compilacion(self.resultado)
         self._estado("CPU reiniciada. Pulse 'Paso (1 instr.)' o 'Ejecutar todo'.")
-
-    def compilar_y_ejecutar_rte(self) -> None:
-        resultado = self.compilar()
-        if resultado is None or not resultado.ok:
-            return
-        self.config(cursor="watch")
-        self._estado("Ejecutando escenario RTE en la CPU de Enigma-64...")
-        self.update_idletasks()
-        try:
-            ejecucion = servicio.ejecutar(resultado)
-        except Exception as exc:
-            messagebox.showerror("CPU", f"{type(exc).__name__}: {exc}")
-            return
-        finally:
-            self.config(cursor="")
-        self.enlazador.mostrar_ejecucion(ejecucion)
-        self.rte.mostrar_rte(servicio.inspeccionar_rte(ejecucion))
-        self.cuaderno.select(self.rte)
-        self._estado(f"RTE ejecutado: R5 = {ejecucion.valor_retorno}.")
 
     # -- estado -------------------------------------------------------------
 
