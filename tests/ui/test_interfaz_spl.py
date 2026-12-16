@@ -172,6 +172,16 @@ def test_la_ventana_tiene_solo_las_pestanas_de_la_cadena(ventana):
         "a. Lexico", "b. Sintactico", "c. Semantico", "d. Ensamblador generado"]
 
 
+def test_las_filas_de_las_tablas_no_recortan_su_letra(ventana):
+    # El alto de fila se mide de la letra real: en pantallas donde 9 pt ocupan
+    # 28 px, un rowheight fijo de 20 px aplastaba las filas.
+    from tkinter import font as tkfont, ttk
+    from enigma64.ui.tema import mono
+
+    alto = int(ttk.Style(ventana).lookup("Treeview", "rowheight"))
+    assert alto >= tkfont.Font(root=ventana, font=mono(9)).metrics("linespace")
+
+
 def test_compilar_llena_todas_las_pestanas(ventana):
     for nombre, _ in EJEMPLOS:
         ventana.elegir_ejemplo(nombre)

@@ -146,11 +146,33 @@ def sans(tam: int = 10, negrita: bool = False) -> Tuple[str, int, str]:
     return (_FAMILIAS["sans"], round(tam), "bold" if negrita else "normal")
 
 
+#: Alto mínimo de fila de las tablas y aire sobre el alto de línea de su letra
+ALTO_FILA_MINIMO = 20
+MARGEN_FILA = 6
+
+
+def alto_fila(raiz, fuente: Tuple[str, int, str], margen: int = MARGEN_FILA) -> int:
+    """
+    Alto en píxeles de una fila de Treeview para que `fuente` quepa completa.
+
+    El tamaño de la letra va en puntos y su alto real en píxeles depende de la
+    escala de pantalla y de la fuente instalada (en algunos escritorios Linux
+    una letra de 9 pt mide 28 px): un rowheight fijo la recorta. Por eso se mide.
+    """
+    try:
+        linea = tkfont.Font(root=raiz, font=fuente).metrics("linespace")
+    except Exception:  # pragma: no cover - sin intérprete Tk utilizable
+        return ALTO_FILA_MINIMO
+    return max(ALTO_FILA_MINIMO, int(linea) + margen)
+
+
 # ---------------------------------------------------------------------------
 # Estilos ttk
 # ---------------------------------------------------------------------------
 
-_APLICADO = {"si": False}
+#: Estilo marcador: los estilos ttk son de cada intérprete Tk (cada raíz), no del
+#: proceso, así que la marca de "tema ya aplicado" se guarda en el propio estilo.
+_ESTILO_MARCA = "Noctua.Aplicado"
 
 
 def aplicar_tema(raiz) -> ttk.Style:
@@ -158,8 +180,9 @@ def aplicar_tema(raiz) -> ttk.Style:
     Instala el tema Noctua sobre la raiz Tk indicada.
 
     Es idempotente: los estilos ttk son globales al interprete, asi que
-    llamarlo desde varias ventanas (por ejemplo al abrir un panel suelto) no
-    duplica trabajo ni rompe nada.
+    llamarlo desde varias ventanas de la misma raiz (por ejemplo al abrir un
+    panel suelto) no duplica trabajo. Una raiz Tk nueva es otro interprete y
+    recibe el tema completo.
     """
     _resolver_familias()
     estilo = ttk.Style(raiz)
@@ -169,7 +192,7 @@ def aplicar_tema(raiz) -> ttk.Style:
     except Exception:  # pragma: no cover - raices no configurables
         pass
 
-    if _APLICADO["si"]:
+    if estilo.lookup(_ESTILO_MARCA, "aplicado") == "si":
         return estilo
 
     # 'clam' es el unico tema incorporado que permite recolorear casi todo.
@@ -269,8 +292,8 @@ def aplicar_tema(raiz) -> ttk.Style:
 
     # -- tablas (Treeview) y paneles divididos -------------------------------
     estilo.configure("Treeview", background=p["abismo"], fieldbackground=p["abismo"],
-                     foreground=p["texto"], bordercolor=p["borde"], rowheight=20,
-                     font=mono(9))
+                     foreground=p["texto"], bordercolor=p["borde"],
+                     rowheight=alto_fila(raiz, mono(9)), font=mono(9))
     estilo.map("Treeview", background=[("selected", p["seleccion"])],
                foreground=[("selected", p["ambar"])])
     estilo.configure("Treeview.Heading", background=p["elevado_alto"], foreground=p["ambar"],
@@ -279,7 +302,7 @@ def aplicar_tema(raiz) -> ttk.Style:
     estilo.configure("TPanedwindow", background=p["abismo"])
     estilo.configure("Interno.TNotebook", background=p["noche"])
 
-    _APLICADO["si"] = True
+    estilo.configure(_ESTILO_MARCA, aplicado="si")
     return estilo
 
 
