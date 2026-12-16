@@ -88,7 +88,6 @@ class VentanaEnigma(tk.Tk):
         )
         for atributo, texto in PESTANAS:
             self.cuaderno.add(getattr(self, atributo), text=texto)
-        self.cuaderno.hide(self.rte)
         self._construir_barra_estado()
 
         self.bind_all("<Control-Return>", lambda _e: self.compilar())
