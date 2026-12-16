@@ -1,0 +1,26 @@
+/* ============================================================================
+ * actual.spl — Programa que usa la biblioteca precompilada libreria.tobj
+ *
+ * 'extern' declara la firma (el semántico verifica tipos y aridad) y el
+ * enlazador une las llamadas con el código ya compilado del .tobj:
+ *     python -m spl.compilador spl/compilador/ejemplos/bibliotecas/actual.spl \
+ *         --enlazar spl/compilador/ejemplos/bibliotecas/libreria.tobj --ejecutar
+ * ============================================================================ */
+
+extern function int sumar(int a, int b);
+extern function int cuadrado(int x);
+extern function int siguiente_id();
+extern function void saludar();
+
+int resultado = 0;
+int id1 = 0;
+int id2 = 0;
+
+function int main() {
+    saludar();
+    resultado = sumar(cuadrado(3), 4);   /* 9 + 4 = 13 */
+    id1 = siguiente_id();                /* 1001 */
+    id2 = siguiente_id();                /* 1002 */
+    print_int(resultado);
+    return resultado;
+}

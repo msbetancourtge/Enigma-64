@@ -7,6 +7,11 @@ Orquesta de principio a fin las fases del compilador:
   -> AnalizadorSemantico -> GeneradorCodigoSPL (.asm) -> Ensamblador (modulo reubicable)
   -> Enlazador (imagen absoluta en la direccion de carga, con la FPU como segundo modulo)
   -> CargadorEnigma (volcado binario 0s/1s) -> CPU Enigma-64 (ejecucion paso a paso).
+
+Bibliotecas precompiladas: con modo_biblioteca=True un archivo sin main se
+compila a un módulo objeto reubicable (.tobj) que exporta sus funciones; otro
+programa las declara con 'extern function ...;' y las recibe en `bibliotecas`,
+y el enlazador resuelve las llamadas contra ese módulo.
 """
 
 from __future__ import annotations
@@ -28,12 +33,17 @@ from spl.compilador.ast_nodos import ProgramaAST
 from spl.compilador.generador import (
     DIRECCION_BASE_CODIGO,
     MODOS_ACCESO,
+    RUTINA_ALLOC,
+    RUTINA_FREE,
+    RUTINA_GC_COLLECT,
     RUTINA_CHECK_STACK,
     ErrorGeneracion,
     REGISTROS_TRAZA,
     ResultadoEnsambladoPrograma,
     a_con_signo_64,
+    ensamblar_modulo_biblioteca,
     ensamblar_programa_completo,
+    funciones_exportadas,
     generar_programa_completo,
     interpretar_valor,
 )
@@ -46,12 +56,17 @@ from spl.compilador.rt_errores import (
 from spl.compilador.parser import CompiladorParser
 from spl.compilador.semantico import (
     AnalizadorSemantico,
+    ErrorSemantico,
     ResultadoSemantico,
     SimboloVariable,
 )
 from spl.compilador.tablas import GestorTablasSimbolos
-from spl.enlazador.enlace import ResultadoEnlace
+from spl.compilador.tobj import guardar_modulo_tobj
+from spl.enlazador.enlace import ResultadoEnlace, SimboloNoDefinido
 from spl.enlazador.objeto import ErrorEnlazador, ModuloObjeto
+
+#: Una biblioteca se entrega ya cargada o como ruta a su .tobj
+FuenteBiblioteca = Union[ModuloObjeto, str, Path]
 from spl.preprocesador.motor import (
     PreprocesadorError,
     ResultadoPreprocesamiento,
@@ -118,6 +133,15 @@ class ResultadoCompilacion:
     binario_e64: Optional[BinarioEnigma] = None   # imagen enlazada en memoria (no se serializa)
     volcado_binario: str = ""
     errores: List[ErrorCompilacion] = field(default_factory=list)
+    # Bibliotecas precompiladas (.tobj) enlazadas con el programa ('extern')
+    bibliotecas: Tuple[ModuloObjeto, ...] = ()
+    # Modo biblioteca: el módulo reubicable producido (se guarda como .tobj)
+    modulo_biblioteca: Optional[ModuloObjeto] = None
+    ruta_tobj: Optional[str] = None
+
+    @property
+    def es_biblioteca(self) -> bool:
+        return self.modulo_biblioteca is not None
 
     @property
     def codigo_pre(self) -> str:
@@ -233,6 +257,9 @@ class CompiladorSPL:
         politica_heap: str = "first-fit",
         tam_heap: int = TAMANO_HEAP_DEFECTO,
         modulos_runtime_extra: Optional[Sequence[ModuloObjeto]] = None,
+        bibliotecas: Optional[Sequence[FuenteBiblioteca]] = None,
+        modo_biblioteca: bool = False,
+        nombre_biblioteca: Optional[str] = None,
     ) -> None:
         if modo_acceso not in MODOS_ACCESO:
             raise ValueError(f"modo de acceso '{modo_acceso}' invalido: use {' o '.join(MODOS_ACCESO)}")
@@ -246,6 +273,48 @@ class CompiladorSPL:
         self.politica_heap = politica_ok
         self.tam_heap = tam_ok
         self.modulos_runtime_extra: Tuple[ModuloObjeto, ...] = tuple(modulos_runtime_extra or ())
+        # Bibliotecas precompiladas (.tobj o ModuloObjeto) que definen las funciones 'extern'
+        self.bibliotecas: Tuple[FuenteBiblioteca, ...] = tuple(bibliotecas or ())
+        # Compilar a biblioteca (.tobj): sin main ni punto de entrada, exporta sus funciones
+        self.modo_biblioteca = modo_biblioteca
+        self.nombre_biblioteca = nombre_biblioteca
+        if modo_biblioteca:
+            self.exigir_main = False
+
+    def _cargar_bibliotecas(self) -> Tuple[ModuloObjeto, ...]:
+        """Lee cada biblioteca .tobj (o la toma ya cargada); ObjetoInvalido si alguna está mal."""
+        modulos: List[ModuloObjeto] = []
+        for fuente in self.bibliotecas:
+            if isinstance(fuente, ModuloObjeto):
+                modulos.append(fuente)
+            else:
+                ruta = Path(fuente)
+                if not ruta.is_file():
+                    raise ErrorEnlazador(f"biblioteca precompilada no encontrada: {ruta}")
+                modulos.append(ModuloObjeto.desde_archivo(ruta))
+        return tuple(modulos)
+
+    @staticmethod
+    def _errores_extern_sin_resolver(exc: SimboloNoDefinido, sem: ResultadoSemantico) -> List[ErrorCompilacion]:
+        """Traduce cada 'FN_x sin resolver' a un error que nombra la función extern y su línea."""
+        errores: List[ErrorCompilacion] = []
+        for simbolo in sorted(exc.faltantes):
+            if not simbolo.startswith("FN_"):
+                continue
+            firma = sem.tabla.funciones.get(simbolo[3:])
+            if firma is not None and firma.es_externa:
+                errores.append(ErrorCompilacion(
+                    etapa="enlazador",
+                    linea=firma.linea,
+                    columna=firma.columna,
+                    mensaje=(
+                        f"la funcion extern '{firma.nombre}' no la exporta ninguna biblioteca enlazada "
+                        f"(enlace el .tobj que la define, p. ej. --enlazar libreria.tobj)"
+                    ),
+                ))
+        if len(errores) != len(exc.faltantes):
+            return []   # faltan también símbolos que no son extern: se informa el error original
+        return sorted(errores, key=lambda e: (e.linea, e.columna))
 
     def compilar_texto(
         self,
@@ -339,6 +408,15 @@ class CompiladorSPL:
             exigir_main=self.exigir_main,
         ).analizar(ast)
         res.resultado_semantico = sem
+        if self.modo_biblioteca:
+            firma_main = sem.tabla.funciones.get("main")
+            if firma_main is not None and firma_main.definida:
+                sem.errores.append(ErrorSemantico(
+                    linea=firma_main.linea,
+                    columna=firma_main.columna,
+                    mensaje="una biblioteca no define 'main': el punto de entrada lo pone el programa que la enlaza",
+                    simbolo="main",
+                ))
         if not sem.exito:
             for err_sem in sem.errores:
                 res.errores.append(
@@ -352,6 +430,20 @@ class CompiladorSPL:
             return res
 
         # 4. Generador de Código SPL -> Ensamblador Enigma-64
+        if self.modo_biblioteca:
+            return self._generar_biblioteca(res, ast, sem, parser.tablas, ruta_str, ruta_salida_asm)
+
+        try:
+            bibliotecas = self._cargar_bibliotecas()
+        except ErrorEnlazador as exc:
+            res.errores.append(ErrorCompilacion(etapa="enlazador", linea=0, columna=0,
+                                                mensaje=f"{type(exc).__name__}: {exc}"))
+            return res
+        res.bibliotecas = bibliotecas
+        # Si una biblioteca usa new/delete/gc(), el programa reserva e inicializa el montículo
+        importados_libs = {s.nombre for m in bibliotecas for s in m.importaciones}
+        forzar_heap = bool(importados_libs & {RUTINA_ALLOC, RUTINA_FREE, RUTINA_GC_COLLECT})
+
         try:
             # Se enlazan los módulos inyectados o, si no hay, los de enigma64/runtime/
             # (ensamblar_programa_completo): RT_CHECK_STACK se emite si y solo si
@@ -368,12 +460,14 @@ class CompiladorSPL:
                 verificar_pila=verificar_pila,
                 politica_heap=self.politica_heap,
                 tam_heap=self.tam_heap,
+                forzar_heap=forzar_heap,
             )
             ens = ensamblar_programa_completo(
                 asm_usuario,
                 rutinas_fpu,
                 direccion_base=self.direccion_base,
                 modulos_runtime_extra=self.modulos_runtime_extra,
+                modulos_usuario=bibliotecas,
             )
         except ErrorGeneracion as exc:
             res.errores.append(
@@ -386,6 +480,11 @@ class CompiladorSPL:
             )
             return res
         except Exception as exc:  # ErrorEnsamblador, ErrorEnlazador u otro
+            if isinstance(exc, SimboloNoDefinido):
+                errores_extern = self._errores_extern_sin_resolver(exc, sem)
+                if errores_extern:
+                    res.errores.extend(errores_extern)
+                    return res
             res.errores.append(
                 ErrorCompilacion(
                     etapa="enlazador" if isinstance(exc, ErrorEnlazador) else "ensamblador",
@@ -411,6 +510,71 @@ class CompiladorSPL:
 
         res.ok = True
         return res
+
+    def _generar_biblioteca(
+        self,
+        res: ResultadoCompilacion,
+        ast: ProgramaAST,
+        sem: ResultadoSemantico,
+        tablas: Optional[GestorTablasSimbolos],
+        ruta_str: Optional[str],
+        ruta_salida_asm: Optional[Union[str, Path]],
+    ) -> ResultadoCompilacion:
+        """Modo biblioteca: genera y ensambla el módulo reubicable, sin enlazarlo."""
+        nombre = self.nombre_biblioteca or (Path(ruta_str).stem if ruta_str else "biblioteca")
+        exportar = funciones_exportadas(ast)
+        try:
+            verificar_pila = runtime_disponible_define(RUTINA_CHECK_STACK)
+            asm, rutinas_fpu = generar_programa_completo(
+                ast,
+                sem,
+                tablas,
+                modo_acceso=self.modo_acceso,
+                verificar_pila=verificar_pila,
+                modo_biblioteca=True,
+            )
+            modulo = ensamblar_modulo_biblioteca(asm, nombre, exportar)
+        except ErrorGeneracion as exc:
+            res.errores.append(ErrorCompilacion(etapa="generador", linea=exc.linea,
+                                                columna=exc.columna, mensaje=exc.mensaje))
+            return res
+        except Exception as exc:  # ErrorEnsamblador u objeto inválido
+            res.errores.append(ErrorCompilacion(etapa="ensamblador", linea=0, columna=0,
+                                                mensaje=f"{type(exc).__name__}: {exc}"))
+            return res
+
+        res.asm_usuario = res.asm_completo = asm
+        res.modulo_biblioteca = modulo
+        res.volcado_binario = modulo.formatear_binario_bits()
+        if ruta_salida_asm is not None:
+            p_asm = Path(ruta_salida_asm).resolve()
+            p_asm.parent.mkdir(parents=True, exist_ok=True)
+            p_asm.write_text(asm, encoding="utf-8")
+        res.ok = True
+        return res
+
+    @staticmethod
+    def guardar_biblioteca(comp: ResultadoCompilacion, ruta_tobj: Union[str, Path]) -> str:
+        """Escribe el módulo de una compilación en modo biblioteca como .tobj."""
+        if not comp.ok or comp.modulo_biblioteca is None:
+            raise ErrorGeneracion("solo se guarda como .tobj una biblioteca compilada sin errores")
+        firmas = []
+        if comp.resultado_semantico is not None:
+            for fn in comp.resultado_semantico.tabla.funciones.values():
+                if fn.definida and not fn.es_intrinseca and not fn.es_anidada:
+                    params = ", ".join(f"{t} {n or '_'}" for n, t in fn.parametros)
+                    firmas.append(f"  extern function {fn.retorno} {fn.nombre}({params});")
+        encabezado = [
+            f"{Path(ruta_tobj).name} - biblioteca SPL precompilada (modulo objeto reubicable de Enigma-64)",
+            f"Generada desde {Path(comp.ruta_fuente).name if comp.ruta_fuente else '<texto>'} "
+            f"con: python -m spl.compilador <fuente>.spl --compilar-modulo",
+            "Para usarla, declare en el programa:",
+            *firmas,
+            f"y enlace: python -m spl.compilador programa.spl --enlazar {Path(ruta_tobj).name} --ejecutar",
+        ]
+        ruta = guardar_modulo_tobj(comp.modulo_biblioteca, ruta_tobj, encabezado)
+        comp.ruta_tobj = ruta
+        return ruta
 
     def compilar_archivo(
         self,

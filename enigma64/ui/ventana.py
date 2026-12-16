@@ -18,7 +18,7 @@ from __future__ import annotations
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Optional
+from typing import List, Optional
 
 from . import servicio
 from .tema import COMPUTADOR, EMPRESA, MARGEN, PALETA, aplicar_tema, mono, sans
@@ -62,11 +62,14 @@ class VentanaEnigma(tk.Tk):
         self.modo_acceso = tk.StringVar(value="enlaces")
         self.politica_heap = tk.StringVar(value="first-fit")
         self.tam_heap = tk.StringVar(value="16384")
+        self.bibliotecas: List[Path] = []   # .tobj que definen las funciones 'extern'
 
         self._construir_cabecera()
         self.cuaderno = ttk.Notebook(self)
         self.cuaderno.pack(fill="both", expand=True, padx=MARGEN, pady=(0, MARGEN // 2))
-        self.fuente = VistaFuente(self.cuaderno, self.compilar, self.abrir, self.guardar, self.elegir_ejemplo)
+        self.fuente = VistaFuente(self.cuaderno, self.compilar, self.abrir, self.guardar, self.elegir_ejemplo,
+                                  al_compilar_modulo=self.compilar_modulo,
+                                  al_elegir_bibliotecas=self.elegir_bibliotecas)
         self.preprocesador = VistaPreprocesador(self.cuaderno)
         self.compilador = VistaCompilador(self.cuaderno)
         self.ensamblador = VistaEnsamblador(self.cuaderno)
@@ -189,6 +192,7 @@ class VentanaEnigma(tk.Tk):
                 modo_acceso=self.modo_acceso.get() or "enlaces",
                 politica_heap=self.politica_heap.get() or "first-fit",
                 tam_heap=tam_h,
+                bibliotecas=self.bibliotecas,
             )
             carga = None
             if resultado.ok:
@@ -212,6 +216,48 @@ class VentanaEnigma(tk.Tk):
         else:
             self._estado(f"Error en la etapa {resultado.etapa_fallida}: vea la pestana Codigo fuente.")
         return resultado
+
+    def elegir_bibliotecas(self) -> None:
+        """Elige los .tobj precompilados que se enlazan con el programa ('extern')."""
+        rutas = filedialog.askopenfilenames(
+            title="Bibliotecas precompiladas a enlazar",
+            filetypes=[("Modulos objeto SPL", "*.tobj"), ("Todos", "*.*")])
+        if rutas:
+            self.bibliotecas = [Path(r) for r in rutas]
+        elif self.bibliotecas and messagebox.askyesno(
+                "Bibliotecas", "¿Quitar las bibliotecas elegidas? El programa se enlazara sin ellas."):
+            self.bibliotecas = []
+        self.fuente.mostrar_bibliotecas(self.bibliotecas)
+        nombres = ", ".join(r.name for r in self.bibliotecas) or "ninguna"
+        self._estado(f"Bibliotecas a enlazar: {nombres}. Pulse Compilar.")
+
+    def compilar_modulo(self) -> None:
+        """Compila el editor como biblioteca (sin main) y la guarda como .tobj."""
+        sugerido = (self.ruta.stem if self.ruta is not None else "libreria") + ".tobj"
+        destino = filedialog.asksaveasfilename(
+            title="Guardar biblioteca precompilada", defaultextension=".tobj", initialfile=sugerido,
+            initialdir=str(self.ruta.parent) if self.ruta is not None else None,
+            filetypes=[("Modulos objeto SPL", "*.tobj")])
+        if not destino:
+            return
+        self.config(cursor="watch")
+        self.update_idletasks()
+        try:
+            comp = servicio.compilar_biblioteca(
+                self.fuente.editor.obtener(), Path(destino), self.ruta,
+                modo_acceso=self.modo_acceso.get() or "enlaces")
+        finally:
+            self.config(cursor="")
+        if not comp.ok:
+            self.fuente.errores.fijar("\n".join(str(e) for e in comp.errores))
+            self._estado("La biblioteca tiene errores: vea el panel de errores.")
+            return
+        exporta = ", ".join(s.nombre[3:] if s.nombre.startswith("FN_") else s.nombre
+                            for s in comp.modulo_biblioteca.exportaciones)
+        self.fuente.errores.fijar(
+            f"Biblioteca guardada en {comp.ruta_tobj}\nExporta: {exporta}\n"
+            "Usela desde otro programa con 'extern function ...;' y el boton 'Bibliotecas .tobj...'.")
+        self._estado(f"Biblioteca precompilada guardada: {Path(destino).name}.")
 
     def enlazar_y_cargar(self) -> None:
         if self.compilar() is not None:

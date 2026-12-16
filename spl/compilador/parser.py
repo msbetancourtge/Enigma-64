@@ -261,6 +261,17 @@ class _ProduccionesDeclaraciones:
                                | declaracion_variable"""
         p[0] = p[1]
 
+    def p_declaracion_externa_extern(self, p):
+        """declaracion_externa : EXTERN encabezado_funcion PUNTO_Y_COMA"""
+        # Prototipo de una función que vive en un módulo precompilado (.tobj):
+        # el semántico la acepta sin cuerpo y el enlazador resuelve FN_<nombre>.
+        funcion = p[2]
+        funcion.cuerpo = None
+        funcion.es_externa = True
+        pos = _pos(p, 1)  # la construcción empieza en 'extern'
+        funcion.linea, funcion.columna = pos["linea"], pos["columna"]
+        p[0] = funcion
+
     def p_declaracion_externa_error(self, p):
         """declaracion_externa : error PUNTO_Y_COMA"""
         # Recuperación en modo pánico: se descartan los tokens hasta el ';'

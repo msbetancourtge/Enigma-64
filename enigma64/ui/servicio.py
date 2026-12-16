@@ -240,10 +240,12 @@ def compilar(
     modo_acceso: str = "enlaces",
     politica_heap: str = "first-fit",
     tam_heap: int = TAMANO_HEAP_DEFECTO,
+    bibliotecas: Optional[Sequence[Path]] = None,
 ) -> ResultadoPipeline:
     """
     Compila el texto del editor. Si vino de un archivo, sus #include se buscan
-    tambien en la carpeta de ese archivo.
+    tambien en la carpeta de ese archivo. `bibliotecas` son modulos precompilados
+    (.tobj) que definen las funciones 'extern' del programa.
     """
     nombre = ruta.name if ruta is not None else "fuente.spl"
     dirs = [str(ruta.parent)] if ruta is not None else None
@@ -253,6 +255,7 @@ def compilar(
         modo_acceso=modo_acceso,
         politica_heap=politica_heap,
         tam_heap=tam_heap,
+        bibliotecas=bibliotecas,
     ).compilar_texto(fuente)
 
     pre = compilacion.preprocesamiento
@@ -332,6 +335,28 @@ def compilar(
         politica_heap=politica_heap,
         tam_heap=tam_heap,
     )
+
+
+def compilar_biblioteca(
+    fuente: str,
+    destino: Path,
+    ruta: Optional[Path] = None,
+    modo_acceso: str = "enlaces",
+) -> ResultadoCompilacion:
+    """
+    Compila el texto del editor como biblioteca (sin main) y, si no hay errores,
+    la guarda como modulo precompilado .tobj en `destino`.
+    """
+    dirs = [str(ruta.parent)] if ruta is not None else None
+    compilacion = CompiladorSPL(
+        dirs_inclusion=dirs,
+        modo_acceso=modo_acceso,
+        modo_biblioteca=True,
+        nombre_biblioteca=Path(destino).stem,
+    ).compilar_texto(fuente, ruta_origen=ruta if ruta is not None and ruta.is_file() else None)
+    if compilacion.ok:
+        CompiladorSPL.guardar_biblioteca(compilacion, destino)
+    return compilacion
 
 
 def _nombre_archivo(archivo: Optional[str], nombre_fuente: str) -> str:

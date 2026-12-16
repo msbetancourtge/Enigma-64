@@ -9,6 +9,7 @@ texto (0 y 1).
 from __future__ import annotations
 
 import tkinter as tk
+from pathlib import Path
 from tkinter import ttk
 from typing import Callable, Optional, Sequence, Tuple
 
@@ -134,7 +135,9 @@ class VistaFuente(ttk.Frame):
     """Editor del programa: se escribe aqui o se abre un .spl."""
 
     def __init__(self, maestro, al_compilar: Callable[[], None], al_abrir: Callable[[], None],
-                 al_guardar: Callable[[], None], al_elegir_ejemplo: Callable[[str], None]) -> None:
+                 al_guardar: Callable[[], None], al_elegir_ejemplo: Callable[[str], None],
+                 al_compilar_modulo: Optional[Callable[[], None]] = None,
+                 al_elegir_bibliotecas: Optional[Callable[[], None]] = None) -> None:
         super().__init__(maestro, padding=8)
         _titulo(self, "Codigo fuente SPL",
                 "Escriba el programa o abra un archivo .spl. 'Compilar' ejecuta toda la cadena: "
@@ -152,6 +155,13 @@ class VistaFuente(ttk.Frame):
                    command=al_compilar).pack(side="right")
         self.archivo = ttk.Label(barra, text="(sin archivo)", style="TenueNoche.TLabel")
         self.archivo.pack(side="right", padx=12)
+        # Bibliotecas precompiladas: compilar este archivo a .tobj o enlazar .tobj ('extern')
+        self.bibliotecas = ttk.Label(barra, text="", style="TenueNoche.TLabel")
+        if al_elegir_bibliotecas is not None:
+            ttk.Button(barra, text="Bibliotecas .tobj...", command=al_elegir_bibliotecas).pack(side="right")
+            self.bibliotecas.pack(side="right", padx=(12, 6))
+        if al_compilar_modulo is not None:
+            ttk.Button(barra, text="Compilar a .tobj...", command=al_compilar_modulo).pack(side="right", padx=6)
 
         panel = ttk.PanedWindow(self, orient="vertical")
         panel.pack(fill="both", expand=True)
@@ -164,9 +174,18 @@ class VistaFuente(ttk.Frame):
 
     def mostrar(self, resultado: ResultadoPipeline) -> None:
         if resultado.errores:
-            self.errores.fijar("\n".join(e.texto() for e in resultado.errores))
+            texto = "\n".join(e.texto() for e in resultado.errores)
+            if any("funcion de entrada 'main()'" in e.mensaje for e in resultado.errores):
+                texto += ("\n\nSi este archivo es una biblioteca (sin main), no use 'Compilar': pulse "
+                          "'Compilar a .tobj...' para generar el modulo precompilado.")
+            self.errores.fijar(texto)
         else:
             self.errores.fijar("Sin errores: el programa paso por todas las etapas.")
+
+    def mostrar_bibliotecas(self, rutas: Sequence[Path]) -> None:
+        """Las bibliotecas .tobj que se enlazaran en la proxima compilacion."""
+        nombres = ", ".join(r.name for r in rutas)
+        self.bibliotecas.configure(text=f"enlaza: {nombres}" if nombres else "")
 
 
 # ---------------------------------------------------------------------------

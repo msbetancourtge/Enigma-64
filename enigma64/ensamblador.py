@@ -417,6 +417,7 @@ def ensamblar_modulo(
     nombre: str = "programa",
     exportar: Sequence[str] = (),
     entrada: Optional[str] = "SPL_INICIO",
+    bss_globales: bool = True,
 ) -> "ModuloObjeto":
     """
     Ensambla `codigo_asm` como un módulo objeto reubicable para el enlazador.
@@ -428,7 +429,8 @@ def ensamblar_modulo(
     - Los saltos condicionales son relativos al PC: no se reubican, pero su
       destino debe estar en el mismo módulo.
     - Cada `.bss NOMBRE, TAMANO` reserva una zona en cero en la sección .bss y
-      exporta NOMBRE.
+      exporta NOMBRE; con bss_globales=False queda local (una biblioteca .tobj
+      tiene su propio DATOS sin chocar con el del programa que la enlaza).
     """
     from spl.enlazador.objeto import (
         LIGADURA_GLOBAL,
@@ -449,8 +451,9 @@ def ensamblar_modulo(
     )
 
     simbolos, instrucciones, reservas = _primera_pasada(codigo_asm, 0)
+    nombres_bss = {r[0] for r in reservas}
     for nombre_exp in exportar:
-        if nombre_exp not in simbolos:
+        if nombre_exp not in simbolos and nombre_exp not in nombres_bss:
             raise ErrorEnsamblador(f"Se exporta '{nombre_exp}', que el modulo '{nombre}' no define")
 
     # Reservas .bss: cada una alineada a 8 dentro de una sola sección
@@ -514,7 +517,8 @@ def ensamblar_modulo(
         if n in simbolos:
             return SimboloObjeto(n, 0, simbolos[n], LIGADURA_GLOBAL if n in exportar else LIGADURA_LOCAL)
         if n in offsets_bss:
-            return SimboloObjeto(n, 1, offsets_bss[n], LIGADURA_GLOBAL, SIMBOLO_DATO)
+            ligadura_bss = LIGADURA_GLOBAL if bss_globales or n in exportar else LIGADURA_LOCAL
+            return SimboloObjeto(n, 1, offsets_bss[n], ligadura_bss, SIMBOLO_DATO)
         return SimboloObjeto(n, SECCION_INDEFINIDA, 0, LIGADURA_GLOBAL)
 
     modulo = ModuloObjeto(

@@ -1,7 +1,7 @@
 /* GRAMATICA E-BNF v3 DEL COMPILADOR SPL PARA ENIGMA-64 RTE (Bottlecaps RR-UI) */
 
 Programa ::= DeclaracionExterna*
-DeclaracionExterna ::= DefinicionTDA | DefinicionTypedef | DeclaracionFuncion | DeclaracionVariable
+DeclaracionExterna ::= DefinicionTDA | DefinicionTypedef | DeclaracionFuncion | DeclaracionExtern | DeclaracionVariable
 
 /* 1. Tipos y TDA */
 DefinicionTDA ::= ( 'struct' | 'tda' ) ID '{' CampoTDA+ '}' ';'
@@ -21,6 +21,8 @@ Inicializador ::= Expresion | '{' Inicializador ( ',' Inicializador )* ','? '}'
 
 /* 3. Funciones (definicion o prototipo) */
 DeclaracionFuncion ::= 'function'? EspecificadorTipo ID '(' ( Parametro ( ',' Parametro )* )? ')' ( Bloque | ';' )
+/* Prototipo de una función de un módulo precompilado (.tobj); solo en el nivel superior */
+DeclaracionExtern ::= 'extern' 'function'? EspecificadorTipo ID '(' ( Parametro ( ',' Parametro )* )? ')' ';'
 Parametro ::= EspecificadorTipo ID? DimensionesAbiertas
 
 /* 4. Sentencias y procedimientos anidados */
@@ -68,7 +70,7 @@ LiteralConstante ::= ENTERO_DEC | ENTERO_HEX | ENTERO_BIN | FLOTANTE | STRING | 
 <?TOKENS?>
 
 /* 6. Lexico. Se aplica la coincidencia mas larga; las palabras reservadas tienen prioridad sobre ID:
-   struct tda typedef const int float bool char void function if then else switch case default
+   struct tda typedef const int float bool char void function extern if then else switch case default
    while do for return break continue sizeof true false ref new delete null gc */
 ID ::= [a-zA-Z_] [a-zA-Z0-9_]*
 TIPO_ID ::= ID  /* mismo patron que ID; el lexer lo emite si el nombre fue declarado con typedef */

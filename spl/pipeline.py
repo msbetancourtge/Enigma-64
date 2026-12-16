@@ -127,6 +127,7 @@ class ResultadoCompilacionPipeline:
                     f".text {modulo.seccion('.text').tamano} B, "
                     f"{len(modulo.reubicaciones)} marcas de reubicación, "
                     f"exporta {len(modulo.exportaciones)}, importa {len(modulo.importaciones)}"
+                    + (" (precompilado .tobj)" if any(modulo is b for b in c.bibliotecas) else "")
                 )
 
             # Etapa 4: Enlazador-Cargador y CPU
@@ -193,14 +194,19 @@ class OrquestadorSPL:
         modo_acceso: str = "enlaces",
         politica_heap: str = "first-fit",
         tam_heap: int = TAMANO_HEAP_DEFECTO,
+        bibliotecas: Optional[Sequence[Union[str, Path]]] = None,
     ) -> ResultadoCompilacionPipeline:
-        """Etapas 1 a 4 sobre un archivo .spl (o un texto, con es_archivo=False)."""
+        """
+        Etapas 1 a 4 sobre un archivo .spl (o un texto, con es_archivo=False).
+        `bibliotecas` son módulos precompilados (.tobj) que definen sus funciones 'extern'.
+        """
         compilador = CompiladorSPL(
             dirs_inclusion=self.dirs_inclusion,
             definiciones=definiciones,
             modo_acceso=modo_acceso,
             politica_heap=politica_heap,
             tam_heap=tam_heap,
+            bibliotecas=bibliotecas,
         )
         opciones = dict(emitir_pre=emitir_pre, ruta_salida_pre=ruta_salida_pre,
                         ruta_salida_asm=ruta_salida_asm, incluir_fpu_en_binario=incluir_fpu)

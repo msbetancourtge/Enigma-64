@@ -74,6 +74,8 @@ PALABRAS_RESERVADAS_CONTROL: Dict[str, str] = {
     "function": "FUNCTION",
     "return": "RETURN",
     "break": "BREAK",
+    # Enlace con módulos precompilados (.tobj): extern function int f(int a);
+    "extern": "EXTERN",
 }
 
 PALABRAS_RESERVADAS_TIPOS: Dict[str, str] = {
@@ -122,7 +124,7 @@ PALABRAS_RESERVADAS: Dict[str, str] = {
 SUBCODIGOS_CONTROL: Dict[str, int] = {
     "IF": 1, "THEN": 2, "ELSE": 3, "SWITCH": 4, "CASE": 5, "DEFAULT": 6,
     "WHILE": 7, "DO": 8, "FOR": 9, "CONTINUE": 10,
-    "FUNCTION": 11, "RETURN": 12, "BREAK": 13,
+    "FUNCTION": 11, "RETURN": 12, "BREAK": 13, "EXTERN": 14,
 }
 
 SUBCODIGOS_TIPOS: Dict[str, int] = {
@@ -382,6 +384,8 @@ class CompiladorLexer:
         "WHILE", "DO", "FOR", "CONTINUE",
         # Funciones y secuencia
         "FUNCTION", "RETURN", "BREAK",
+        # Función definida en un módulo precompilado (.tobj)
+        "EXTERN",
         # Tipos primitivos
         "INT_TYPE", "FLOAT_TYPE", "VOID_TYPE", "CHAR_TYPE", "BOOL_TYPE", "CONST",
         # Tipos de Datos Abstractos

@@ -1,0 +1,29 @@
+/* ============================================================================
+ * libreria.spl — Biblioteca SPL precompilada (sin main)
+ *
+ * Se compila UNA vez a un módulo objeto reubicable (.tobj):
+ *     python -m spl.compilador spl/compilador/ejemplos/bibliotecas/libreria.spl --compilar-modulo
+ *
+ * El .tobj exporta FN_sumar, FN_cuadrado, FN_siguiente_id y FN_saludar; un programa
+ * las usa declarándolas con 'extern' (ver actual.spl). Sus globales y cadenas
+ * se inicializan solas en la primera llamada a cualquiera de sus funciones.
+ * ============================================================================ */
+
+int ultimo_id = 1000;
+
+function int sumar(int a, int b) {
+    return a + b;
+}
+
+function int cuadrado(int x) {
+    return x * x;
+}
+
+function int siguiente_id() {
+    ultimo_id = ultimo_id + 1;
+    return ultimo_id;
+}
+
+function void saludar() {
+    print("Hola desde libreria.tobj\n");
+}

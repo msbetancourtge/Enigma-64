@@ -423,6 +423,9 @@ class FirmaFuncion:
     parametros: List[Tuple[Optional[str], TipoResuelto]] = field(default_factory=list)
     definida: bool = False
     es_intrinseca: bool = False
+    # 'extern': el código está en otro módulo objeto (.tobj); el enlazador
+    # resuelve FN_<nombre>. Si el archivo la define después, deja de ser externa.
+    es_externa: bool = False
     tam_locales: int = 0
     simbolos_parametros: List[SimboloVariable] = field(default_factory=list)
     simbolos_locales: List[SimboloVariable] = field(default_factory=list)
@@ -564,6 +567,9 @@ class TablaSimbolosSemantica:
         else:
             for fn in funcs_usuario:
                 params = ", ".join(f"{t} {n or '_'}" for n, t in fn.parametros)
+                if fn.es_externa and not fn.definida:
+                    lineas.append(f"  - {fn.retorno} {fn.nombre}({params}) [extern: modulo precompilado .tobj]")
+                    continue
                 estado = "definida" if fn.definida else "solo prototipo"
                 lineas.append(
                     f"  - {fn.retorno} {fn.nombre}({params}) [{estado}, ENTER {fn.tam_locales}]"
@@ -1053,7 +1059,7 @@ class AnalizadorSemantico(VisitanteAST):
 
         # Verificar que todo prototipo de usuario tenga su definición
         for nombre, firma in self.tabla.funciones.items():
-            if not firma.es_intrinseca and not firma.definida:
+            if not firma.es_intrinseca and not firma.definida and not firma.es_externa:
                 self.errores.append(
                     ErrorSemantico(
                         linea=firma.linea,
@@ -1066,7 +1072,13 @@ class AnalizadorSemantico(VisitanteAST):
         # Verificar existencia de main sin parámetros (punto de entrada 0x00200000)
         if self.exigir_main:
             firma_main = self.tabla.funciones.get("main")
-            if firma_main is None or not firma_main.definida:
+            if firma_main is not None and firma_main.es_externa and not firma_main.definida:
+                self._reportar(
+                    nodo,
+                    "la funcion de entrada 'main()' no puede ser 'extern': el programa debe definirla",
+                    simbolo="main",
+                )
+            elif firma_main is None or not firma_main.definida:
                 self._reportar(
                     nodo,
                     "el programa debe definir la funcion de entrada 'main()' sin parametros",
@@ -1469,9 +1481,12 @@ class AnalizadorSemantico(VisitanteAST):
                 )
                 return TIPO_ERROR
             firma = previa
+            if nodo.es_externa and not firma.definida:
+                firma.es_externa = True
             if not nodo.es_prototipo:
                 firma.parametros = params_resueltos
                 firma.definida = True
+                firma.es_externa = False   # definida aquí: el módulo la exporta
                 firma.linea = nodo.linea
                 firma.columna = nodo.columna
         else:
@@ -1480,6 +1495,7 @@ class AnalizadorSemantico(VisitanteAST):
                 retorno=tipo_ret,
                 parametros=params_resueltos,
                 definida=not nodo.es_prototipo,
+                es_externa=nodo.es_externa,
                 linea=nodo.linea,
                 columna=nodo.columna,
                 profundidad=PROFUNDIDAD_PRIMER_NIVEL,

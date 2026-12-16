@@ -126,6 +126,12 @@ python -m spl --spl spl/compilador/programas_taller02/prog4_matrices_2d.spl
 # de las funciones contenedoras (SPL v3): enlaces de acceso (por omisión) o display
 python -m spl.compilador programa.spl --ejecutar --modo-acceso display
 
+# Bibliotecas precompiladas: compilar una biblioteca (sin main) a .tobj una sola vez
+# y enlazarla con un programa que declara sus funciones con 'extern'
+python -m spl.compilador spl/compilador/ejemplos/bibliotecas/libreria.spl --compilar-modulo
+python -m spl.compilador spl/compilador/ejemplos/bibliotecas/actual.spl \
+    --enlazar spl/compilador/ejemplos/bibliotecas/libreria.tobj --ejecutar
+
 # Tokenizar un archivo en ensamblador (analizador léxico del ensamblador SPL)
 python -m spl.ensamblador spl/ensamblador/ejemplos/prueba.asm
 
@@ -231,6 +237,7 @@ La CPU implementa 41 instrucciones divididas en 6 grupos funcionales:
 - **Compilador SPL**: Analizador léxico PLY para lenguaje imperativo estructurado (tipos primitivos, arreglos, matrices, TDA `struct`, estructuras de control) con gestión integrada de tablas de símbolos (`tablaID`, `tablaNum`, `tablaString`).
 - **Funciones anidadas (SPL v3)**: marco `[BP+0]` BP anterior, `[BP+8]` retorno, `[BP+16]` enlace de acceso, `[BP+24]` 5.º argumento; enlaces de acceso (casos de Aho, Fig. 7.11) o display en la zona estática (`--modo-acceso`). Detalle en `docs/integrantes/informe_integrante3_rte_pila.md`.
 - **Administrador de memoria (SPL v3)**: `enigma64/runtime/rt_heap.asm` atiende `new`/`delete` con etiquetas de frontera (cabecera 24 B + pie 8 B), división y fusión inmediata de bloques libres, políticas *first-fit*/*best-fit* (`--politica-heap`), y detecta puntero nulo o inválido, doble liberación, memoria agotada (tras invocar al GC), choque pila-montículo y recursión infinita (`RT_CHECK_STACK` en cada prólogo). Manual técnico en `docs/integrantes/informe_integrante5_rt_heap.md`.
+- **Bibliotecas precompiladas (`extern`)**: un `.spl` sin `main` se compila con `--compilar-modulo` a un módulo objeto reubicable `.tobj` que exporta `FN_<nombre>` por cada función. Otro programa declara las firmas con `extern function int sumar(int a, int b);` (el semántico verifica tipos y aridad sin tener el cuerpo) y las enlaza con `--enlazar libreria.tobj` (repetible; también en `python -m spl --spl ... --enlazar` y en la GUI con *Compilar a .tobj...* y *Bibliotecas .tobj...*). La biblioteca no tiene punto de entrada: sus globales y cadenas se inicializan en la primera llamada a cualquiera de sus funciones, sus zonas `.bss` son locales al módulo, y si usa la FPU o el montículo se enlazan esos módulos y el programa reserva el montículo. El `.tobj` lo escribe el compilador (`spl/compilador/tobj.py`); el enlazador solo lo lee. Limitaciones: el `.tobj` no guarda tipos (la firma `extern` debe coincidir con la de la biblioteca) y el GC no recorre las globales de la biblioteca como raíces. Ejemplo en `spl/compilador/ejemplos/bibliotecas/`.
 - **Ensamblador SPL**: Analizador léxico PLY de la sintaxis ensambladora de Enigma-64.
 - **Enlazador-Cargador**: Analizador léxico PLY del módulo objeto en texto (`.tobj`), enlace de dos pasadas, reubicación y carga (ver *Enlazador y Cargador de Programas*).
 - **Traductor de compatibilidad**: Traducción automática de ensamblador CacaoCore-64 a Enigma-64 (`LOAD`, `STORE`, `LDB`, `STB`, `LEA`), con reubicación a espacio de usuario y alineación de desplazamientos a múltiplos de 8 bytes; asignación de los 16 registros de CacaoCore a R1–R7 con derrame a memoria, y traducción de su ALU de acumulador a las 16 operaciones de Enigma-64 (`python -m spl.traductor programa.asm --ejecutar`).

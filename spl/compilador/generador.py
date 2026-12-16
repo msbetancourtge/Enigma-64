@@ -387,6 +387,20 @@ def _parsear_tipo_inferido(texto: Optional[str]) -> TipoResuelto:
     return TipoResuelto(base=base_txt, dimensiones=dims, clase_tda=clase_tda)
 
 
+#: Modo biblioteca: bandera (.bss local) que dice si el módulo ya inicializó sus
+#: globales y cadenas, y rutina local que lo hace la primera vez que se llama a
+#: una de sus funciones (una biblioteca no tiene punto de entrada propio).
+SIMBOLO_MODULO_INICIADO = "SPL_MODULO_INICIADO"
+RUTINA_INIT_MODULO = "SPL_INIT_MODULO"
+
+
+def funciones_exportadas(programa: ProgramaAST) -> Tuple[str, ...]:
+    """Etiquetas FN_<nombre> de las funciones de primer nivel definidas en el archivo."""
+    return tuple(
+        f"FN_{fn.nombre}" for fn in programa.funciones() if not fn.es_prototipo and fn.cuerpo is not None
+    )
+
+
 def _programa_usa_heap(programa: ProgramaAST) -> bool:
     """True si el AST usa operaciones de montículo dinámico (new, delete o gc())."""
     for nodo in programa.recorrer():
@@ -419,6 +433,7 @@ class GeneradorCodigoSPL(VisitanteAST):
         politica_heap: str = "first-fit",
         tam_heap: int = TAMANO_HEAP_DEFECTO,
         forzar_heap: bool = False,
+        modo_biblioteca: bool = False,
     ) -> None:
         if modo_acceso not in MODOS_ACCESO:
             raise ValueError(f"modo de acceso '{modo_acceso}' invalido: use {' o '.join(MODOS_ACCESO)}")
@@ -434,6 +449,9 @@ class GeneradorCodigoSPL(VisitanteAST):
         self.tam_heap: int = tam_ok
         self.forzar_heap: bool = forzar_heap
         self.usa_heap: bool = forzar_heap
+        # Biblioteca (.tobj): sin SPL_INICIO ni main; exporta sus funciones, el
+        # programa que la enlaza es quien fija la pila e inicializa el montículo.
+        self.modo_biblioteca: bool = modo_biblioteca
         self.rutinas_fpu_usadas: Set[str] = set()
         self.rutinas_runtime_usadas: Set[str] = set()
         self._anidadas_pendientes: List[DefinicionFuncion] = []
@@ -980,6 +998,9 @@ class GeneradorCodigoSPL(VisitanteAST):
                         )
 
     def visitar_ProgramaAST(self, nodo: ProgramaAST) -> None:
+        if self.modo_biblioteca:
+            self._emitir_biblioteca(nodo)
+            return
         self.usa_heap = self.forzar_heap or _programa_usa_heap(nodo)
         self.emisor.comentario("Programa SPL compilado por GeneradorCodigoSPL (Enigma-64)")
         self.emisor.comentario(
@@ -1009,6 +1030,39 @@ class GeneradorCodigoSPL(VisitanteAST):
             self.visitar_DefinicionFuncion(fn)
 
         self.emisor.etiqueta("SPL_INIT_CADENAS", "inicializacion de cadenas literales en .data")
+        self._emitir_cadenas_literales()
+        self.emisor.instr("RET")
+        self.emitir_zona_datos()
+
+    def _emitir_biblioteca(self, nodo: ProgramaAST) -> None:
+        """
+        Módulo de biblioteca: solo sus funciones, exportadas como FN_<nombre>.
+
+        Como no tiene punto de entrada, sus globales y cadenas se inicializan la
+        primera vez que se llama a cualquiera de sus funciones de primer nivel
+        (SPL_INIT_MODULO, guardada por la bandera SPL_MODULO_INICIADO).
+        """
+        self.usa_heap = False   # el montículo lo reserva e inicializa el programa principal
+        self.emisor.comentario("Modulo de biblioteca SPL compilado por GeneradorCodigoSPL (Enigma-64)")
+        self.emisor.comentario(
+            f"Sin punto de entrada: exporta {', '.join(funciones_exportadas(nodo)) or 'ninguna funcion'}"
+        )
+        for fn in nodo.funciones():
+            self.visitar_DefinicionFuncion(fn)
+
+        self.emisor.etiqueta(RUTINA_INIT_MODULO, "inicializacion diferida de globales y cadenas del modulo")
+        self.emisor.instr(f"LA R5, {SIMBOLO_MODULO_INICIADO}", "R5 = &bandera del modulo")
+        self.emisor.instr("ADDI R4, R0, 1", "R4 = 1")
+        self.emisor.instr("STORE R4, [R5 + 0]", "marcar el modulo como inicializado")
+        for decl_var in nodo.variables_globales():
+            for decl in decl_var.declaradores:
+                self._emitir_inicializacion_variable(decl, es_global=True)
+        self._emitir_cadenas_literales()
+        self.emisor.instr("RET")
+        self.emitir_zona_datos()
+
+    def _emitir_cadenas_literales(self) -> None:
+        """Copia a DATOS los bytes de cada literal de cadena usado por el módulo."""
         for off_cad, raw_bytes in self._cadenas_literales:
             self._cargar_direccion_datos("R3", off_cad, f"R3 = cadena @ {SIMBOLO_DATOS} + {off_cad}")
             for idx, b in enumerate(raw_bytes):
@@ -1019,8 +1073,16 @@ class GeneradorCodigoSPL(VisitanteAST):
                     self.cargar_constante("R2", idx, f"offset {idx}")
                     self.emisor.instr("ADD R2, R3, R2", "dir byte")
                     self.emisor.instr("STB R4, [R2 + 0]", f"cadena[+{idx}]")
-        self.emisor.instr("RET")
-        self.emitir_zona_datos()
+
+    def _emitir_inicializacion_diferida(self) -> None:
+        """Al entrar a una función de biblioteca: si el módulo no se inicializó, hacerlo ahora."""
+        listo = self.emisor.nueva_etiqueta("MODULO_LISTO")
+        self.emisor.instr(f"LA R5, {SIMBOLO_MODULO_INICIADO}", "R5 = &bandera del modulo")
+        self.emisor.instr("LOAD R5, [R5 + 0]", "R5 = 1 si globales y cadenas ya se inicializaron")
+        self.emisor.instr("CMP R5, R0")
+        self.emisor.instr(f"JNZ {listo}", "ya inicializado")
+        self.emisor.instr(f"CALL {RUTINA_INIT_MODULO}", "primera llamada al modulo: inicializar")
+        self.emisor.etiqueta(listo)
 
     @property
     def tamano_datos(self) -> int:
@@ -1040,7 +1102,12 @@ class GeneradorCodigoSPL(VisitanteAST):
                 f".bss {SIMBOLO_DISPLAY}, {TAMANO_PALABRA * (self._profundidad_maxima() + 1)}",
                 "display: DISPLAY[d] = BP del marco activo de profundidad d",
             )
-        if self.usa_heap:
+        if self.modo_biblioteca:
+            self.emisor.instr(
+                f".bss {SIMBOLO_MODULO_INICIADO}, {TAMANO_PALABRA}",
+                "bandera: 1 cuando el modulo ya inicializo globales y cadenas",
+            )
+        if self.usa_heap and not self.modo_biblioteca:
             self.emisor.instr(
                 f".bss {SIMBOLO_HEAP}, {self.tam_heap}",
                 f"monticulo dinamico ({self.tam_heap} B, politica={self.politica_heap}, alineado a 8 B)",
@@ -1113,6 +1180,9 @@ class GeneradorCodigoSPL(VisitanteAST):
                 )
             if self.verificar_pila:
                 self._emitir_verificacion_pila(nodo.linea, nodo.nombre)
+            if self.modo_biblioteca and not firma.es_anidada:
+                # Los parámetros ya están respaldados en el marco: la rutina puede usar R1..R5
+                self._emitir_inicializacion_diferida()
             if self.modo_acceso == "display":
                 self._cargar_direccion_display("R5", firma.profundidad)
                 self.emisor.instr("STORE BP, [R5 + 0]", f"DISPLAY[{firma.profundidad}] = BP de {nodo.nombre}")
@@ -1384,7 +1454,7 @@ class GeneradorCodigoSPL(VisitanteAST):
         firma = nodo.simbolo if isinstance(nodo.simbolo, FirmaFuncion) else None
         if firma is None and self.tabla_semantica is not None:
             firma = self.tabla_semantica.funciones.get(nombre)
-        if firma is not None and not firma.definida and not firma.es_intrinseca:
+        if firma is not None and not firma.definida and not firma.es_intrinseca and not firma.es_externa:
             raise ErrorGeneracion(
                 f"la funcion '{nombre}' solo tiene prototipo y no esta definida",
                 nodo,
@@ -1960,6 +2030,7 @@ def generar_programa_completo(
     politica_heap: str = "first-fit",
     tam_heap: int = TAMANO_HEAP_DEFECTO,
     forzar_heap: bool = False,
+    modo_biblioteca: bool = False,
 ) -> Tuple[str, Tuple[str, ...]]:
     """
     Genera el código ensamblador completo para un ProgramaAST anotado.
@@ -1974,6 +2045,7 @@ def generar_programa_completo(
         politica_heap=politica_heap,
         tam_heap=tam_heap,
         forzar_heap=forzar_heap,
+        modo_biblioteca=modo_biblioteca,
     )
     asm = gen.generar_programa(programa, tabla_sem)
     return asm, tuple(sorted(gen.rutinas_fpu_usadas))
@@ -1985,6 +2057,7 @@ def ensamblar_programa_completo(
     direccion_base: int = DIRECCION_BASE_CODIGO,
     rutinas_runtime_usadas: Sequence[str] = (),
     modulos_runtime_extra: Sequence[ModuloObjeto] = (),
+    modulos_usuario: Sequence[ModuloObjeto] = (),
 ) -> ResultadoEnsambladoPrograma:
     """
     Ensamblador -> módulos reubicables -> enlazador -> imagen absoluta en `direccion_base`.
@@ -1994,6 +2067,10 @@ def ensamblar_programa_completo(
     RT_FREE, RT_GC_COLLECT, RT_CHECK_NULL, RT_CHECK_STACK, RT_ERROR), se enlazan
     automáticamente `modulo_rt_errores()` y los módulos disponibles en `enigma64/runtime/`
     (o los inyectados en `modulos_runtime_extra`).
+
+    `modulos_usuario` son bibliotecas precompiladas (.tobj) que definen las
+    funciones 'extern' del programa: se enlazan al final, y si ellas usan la
+    FPU o el runtime también se enlazan esos módulos.
     """
     rutinas = tuple(sorted(set(rutinas_fpu_usadas)))
     mod_programa = ensamblar_modulo(asm_usuario, "programa")
@@ -2023,7 +2100,26 @@ def ensamblar_programa_completo(
         RUTINA_PRINT_INT,
         RUTINA_PRINT_CHAR,
     }
+    usuario = list(modulos_usuario)
+    exportados_usuario = {s.nombre for m in usuario for s in m.exportaciones}
     importados_prog = {s.nombre for s in mod_programa.importaciones}
+    importados_usuario = {s.nombre for m in usuario for s in m.importaciones}
+    if not rutinas and usuario:
+        # Una biblioteca que opera en punto flotante importa rutinas de la FPU
+        from enigma64.fpu import CODIGO_FPU_ASM, modulo_fpu
+
+        mod_fpu = modulo_fpu()
+        rutinas_lib = sorted((importados_usuario - exportados_usuario) & {s.nombre for s in mod_fpu.exportaciones})
+        if rutinas_lib:
+            rutinas = tuple(rutinas_lib)
+            modulos.append(mod_fpu)
+            asm_completo = (
+                f"{asm_completo.rstrip()}\n\n"
+                f"; ===== Modulo FPU IEEE 754 (enigma64/fpu/), enlazado a continuacion - "
+                f"rutinas usadas por bibliotecas: {', '.join(rutinas)} =====\n"
+                f"{CODIGO_FPU_ASM}"
+            )
+    importados_prog |= importados_usuario - exportados_usuario
     rutinas_rt = tuple(sorted((set(rutinas_runtime_usadas) | importados_prog) & simbolos_rt_conocidos))
 
     extras = list(modulos_runtime_extra)
@@ -2060,6 +2156,14 @@ def ensamblar_programa_completo(
             f"{CODIGO_RT_ERRORES_ASM}"
         )
 
+    for mod_usr in usuario:
+        modulos.append(mod_usr)
+        asm_completo = (
+            f"{asm_completo.rstrip()}\n\n"
+            f"; ===== Modulo precompilado {mod_usr.nombre} (.tobj), enlazado a continuacion - "
+            f"exporta: {', '.join(s.nombre for s in mod_usr.exportaciones)} =====\n"
+        )
+
     enlace = EnlazadorEnigma(modulos).enlazar(direccion_base)
 
     fin_imagen = direccion_base + enlace.tamano_total
@@ -2085,6 +2189,13 @@ def ensamblar_programa_completo(
         rutinas_runtime=rutinas_rt,
         direccion_heap=enlace.simbolos.get(SIMBOLO_HEAP),
     )
+
+
+def ensamblar_modulo_biblioteca(
+    asm_biblioteca: str, nombre: str, exportar: Sequence[str]
+) -> ModuloObjeto:
+    """Módulo objeto reubicable de una biblioteca SPL: sin entrada, sus .bss locales."""
+    return ensamblar_modulo(asm_biblioteca, nombre, exportar=exportar, entrada=None, bss_globales=False)
 
 
 def ensamblar_programa(asm: str, direccion_base: int = DIRECCION_BASE_CODIGO) -> bytes:

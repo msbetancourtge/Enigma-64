@@ -71,6 +71,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Programa SPL (.spl) que se corre por las 4 etapas.",
     )
     parser.add_argument(
+        "--enlazar",
+        action="append",
+        default=[],
+        metavar="BIBLIOTECA.tobj",
+        help="Con --spl: enlaza una biblioteca precompilada que define funciones 'extern' (se puede repetir).",
+    )
+    parser.add_argument(
         "--emitir-pre",
         action="store_true",
         help="Escribe el archivo precompilado .pre junto al fuente.",
@@ -132,6 +139,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             modo_acceso=args.modo_acceso,
             politica_heap=args.politica_heap,
             tam_heap=args.tam_heap,
+            bibliotecas=args.enlazar,
         )]
     elif args.rte is not None:
         if args.rte == "todos":

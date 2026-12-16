@@ -5,6 +5,11 @@ Uso Fase 2 (compilación completa, volcado binario 0/1 y ejecución paso a paso)
     python -m spl.compilador archivo.spl [-o salida.asm] [--emitir-pre] [--binario] [--ejecutar] [--paso-a-paso]
                                          [--modo-acceso {enlaces,display}]
                                          [--politica-heap {first-fit,best-fit}] [--tam-heap N]
+                                         [--enlazar biblioteca.tobj ...]
+
+Bibliotecas precompiladas ('extern'):
+    python -m spl.compilador libreria.spl --compilar-modulo [-o libreria.tobj]
+    python -m spl.compilador actual.spl --enlazar libreria.tobj --ejecutar
 
 Compatibilidad Fase 1 (solo análisis léxico y tablas de símbolos):
     python -m spl.compilador archivo.spl [--sin-tablas] [--solo-lex]
@@ -43,7 +48,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "-o",
         "--salida",
-        help="Guarda el código ensamblador Enigma-64 (.asm) en este archivo",
+        help=(
+            "Guarda el código ensamblador Enigma-64 (.asm) en este archivo; con --compilar-modulo, "
+            "la ruta del módulo precompilado (.tobj)"
+        ),
+    )
+    parser.add_argument(
+        "--compilar-modulo",
+        action="store_true",
+        help=(
+            "Compila una biblioteca (sin main) a un módulo objeto reubicable .tobj que exporta sus "
+            "funciones; por defecto <entrada>.tobj"
+        ),
+    )
+    parser.add_argument(
+        "--enlazar",
+        action="append",
+        default=[],
+        metavar="BIBLIOTECA.tobj",
+        help="Enlaza una biblioteca precompilada que define funciones 'extern' (se puede repetir)",
     )
     parser.add_argument(
         "--emitir-pre",
@@ -156,6 +179,8 @@ def _quiere_compilacion_completa(args: argparse.Namespace) -> bool:
         return False
     return any([
         args.compilar,
+        args.compilar_modulo,
+        bool(args.enlazar),
         args.modo_acceso != "enlaces",
         args.politica_heap != "first-fit",
         args.tam_heap != TAMANO_HEAP_DEFECTO,
@@ -169,12 +194,63 @@ def _quiere_compilacion_completa(args: argparse.Namespace) -> bool:
     ])
 
 
+def _ruta_tobj(args: argparse.Namespace) -> Path:
+    if args.salida:
+        destino = Path(args.salida)
+        return destino if destino.suffix.lower() == ".tobj" else destino.with_suffix(".tobj")
+    if args.entrada:
+        return Path(args.entrada).with_suffix(".tobj")
+    return Path("biblioteca.tobj")
+
+
+def _ejecutar_modo_biblioteca(args: argparse.Namespace, texto: str, salida, err_salida) -> int:
+    """--compilar-modulo: .spl sin main -> módulo objeto reubicable .tobj."""
+    if args.ejecutar or args.paso_a_paso or args.enlazar:
+        err_salida.write("[COMPILADOR] --compilar-modulo no se combina con --ejecutar, --paso-a-paso ni --enlazar: "
+                         "una biblioteca no tiene punto de entrada\n")
+        return 1
+    destino = _ruta_tobj(args)
+    try:
+        compilador = CompiladorSPL(modo_acceso=args.modo_acceso, modo_biblioteca=True,
+                                   nombre_biblioteca=destino.stem)
+    except ValueError as exc:
+        err_salida.write(f"[COMPILADOR] {exc}\n")
+        return 1
+    if args.entrada:
+        comp = compilador.compilar_archivo(args.entrada, emitir_pre=args.emitir_pre)
+    else:
+        comp = compilador.compilar_texto(texto, emitir_pre=args.emitir_pre,
+                                         ruta_salida_pre=Path("stdin.pre") if args.emitir_pre else None)
+    if comp.ruta_pre:
+        err_salida.write(f"[PREPROCESADOR] codigo precompilado emitido: {comp.ruta_pre}\n")
+    if not comp.ok:
+        for err in comp.errores:
+            err_salida.write(f"{err}\n")
+        return 1
+
+    ruta = CompiladorSPL.guardar_biblioteca(comp, destino)
+    err_salida.write(f"[ENSAMBLADOR] biblioteca precompilada guardada en {ruta}\n")
+    if not args.sin_asm:
+        salida.write(comp.asm_usuario if comp.asm_usuario.endswith("\n") else comp.asm_usuario + "\n")
+    modulo = comp.modulo_biblioteca
+    exporta = ", ".join(s.nombre for s in modulo.exportaciones) or "nada"
+    importa = ", ".join(s.nombre for s in modulo.importaciones) or "nada"
+    salida.write(f"; modulo {modulo.nombre}: {len(modulo.seccion('.text').contenido)} B de codigo | "
+                 f"exporta: {exporta} | importa: {importa}\n")
+    if args.binario:
+        salida.write("\n" + comp.volcado_binario + "\n")
+    return 0
+
+
 def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_salida) -> int:
+    if args.compilar_modulo:
+        return _ejecutar_modo_biblioteca(args, texto, salida, err_salida)
     try:
         compilador = CompiladorSPL(
             modo_acceso=args.modo_acceso,
             politica_heap=args.politica_heap,
             tam_heap=args.tam_heap,
+            bibliotecas=args.enlazar,
         )
     except ValueError as exc:
         err_salida.write(f"[COMPILADOR] {exc}\n")
@@ -221,6 +297,8 @@ def _ejecutar_modo_compilador(args: argparse.Namespace, texto: str, salida, err_
         extras_resumen += f" | {SIMBOLO_HEAP} en 0x{comp.direccion_heap:08X} ({compilador.tam_heap} B, {compilador.politica_heap})"
     if comp.rutinas_runtime:
         extras_resumen += f" | runtime: {', '.join(comp.rutinas_runtime)}"
+    if comp.bibliotecas:
+        extras_resumen += f" | bibliotecas: {', '.join(m.nombre for m in comp.bibliotecas)}"
     salida.write(
         f"; retorno main: {comp.tipo_retorno} | codigo enlazado: {len(comp.binario_usuario)} B "
         f"en 0x{comp.direccion_base:08X} | {SIMBOLO_DATOS} en 0x{comp.direccion_datos:08X} | FPU: {fpu_info}"

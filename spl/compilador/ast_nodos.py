@@ -283,6 +283,8 @@ class DefinicionFuncion(NodoAST):
 
     :ivar cuerpo: Bloque de la definición, o None si es un prototipo.
     :ivar con_function: True si se escribió la palabra opcional 'function'.
+    :ivar es_externa: True si es 'extern': prototipo cuyo código está en otro
+        módulo objeto (.tobj) que el enlazador une al programa.
 
     La lista de parámetros '(void)' se normaliza a [] en el parser.
     """
@@ -292,6 +294,7 @@ class DefinicionFuncion(NodoAST):
     parametros: List[Parametro] = field(default_factory=list)
     cuerpo: Optional["Bloque"] = None
     con_function: bool = False
+    es_externa: bool = False
 
     @property
     def es_prototipo(self) -> bool:
